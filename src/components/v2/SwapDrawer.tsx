@@ -2,7 +2,10 @@ import { useEffect, useMemo, useState } from 'react'
 import type { MonthSchedule, Guard, Post, PostId, SwapRequest } from '../../types'
 import { Icon } from '../../ui/icons'
 import { postHours, dowLabelOf, dom, getAssignment } from '../../ui/helpers'
-import { resolveSwap, makeSwapRequest, findSwapSuggestions, type SwapSuggestion } from '../../lib/swap'
+import {
+  resolveSwap, makeSwapRequest, findSwapSuggestions, findSwapConflicts, describeConflict,
+  type SwapInput, type SwapResult,
+} from '../../lib/swap'
 
 interface SelectedCell {
   guardId: string
@@ -73,29 +76,6 @@ function calcHours(schedule: MonthSchedule, posts: Post[], guards: Guard[]): Rec
   return h
 }
 
-function detectNewRule2(before: MonthSchedule, after: MonthSchedule): string[] {
-  const hits: string[] = []
-  for (let i = 1; i < after.days.length; i++) {
-    const prev = after.days[i - 1]
-    const curr = after.days[i]
-    for (const a of curr.assignments) {
-      if (!a.postId) continue
-      const prevA = prev.assignments.find(x => x.guardId === a.guardId)
-      if (prevA?.postId === a.postId) {
-        // 檢查 before 有沒有
-        const beforePrev = before.days.find(d => d.date === prev.date)
-          ?.assignments.find(x => x.guardId === a.guardId)?.postId
-        const beforeCurr = before.days.find(d => d.date === curr.date)
-          ?.assignments.find(x => x.guardId === a.guardId)?.postId
-        if (beforePrev !== beforeCurr || beforePrev !== a.postId) {
-          hits.push(`${a.guardId}|${prev.date}→${curr.date}|${a.postId}`)
-        }
-      }
-    }
-  }
-  return hits
-}
-
 export default function SwapDrawer(p: Props) {
   const {
     schedule, guards, posts, holidays,
@@ -107,7 +87,6 @@ export default function SwapDrawer(p: Props) {
   const [paybackDate, setPaybackDate] = useState<string | null>(null)
   const [applying, setApplying] = useState(false)
   const [failMessage, setFailMessage] = useState<string | null>(null)
-  const [suggestions, setSuggestions] = useState<SwapSuggestion[]>([])
   const open = !!selectedCell
 
   const cellKey = selectedCell ? `${selectedCell.guardId}:${selectedCell.date}` : null
@@ -117,7 +96,6 @@ export default function SwapDrawer(p: Props) {
     setSubstituteId(null)
     setPaybackDate(null)
     setFailMessage(null)
-    setSuggestions([])
   }, [cellKey])
 
   // Esc 關閉
@@ -182,17 +160,33 @@ export default function SwapDrawer(p: Props) {
       const sim = simulateSwapShallow(schedule, selectedCell.date, selectedCell.guardId, substituteId, d.date)
       const hoursAfter = calcHours(sim, posts, guards)
       const spreadAfter = Math.max(...Object.values(hoursAfter)) - Math.min(...Object.values(hoursAfter))
-      const newR2 = detectNewRule2(schedule, sim)
+      const substitutePost = d.assignments.find(a => a.guardId === substituteId)?.postId ?? null
+      const input: SwapInput | null = substitutePost ? {
+        baseline: schedule,
+        borrowDate: selectedCell.date,
+        borrowerId: selectedCell.guardId,
+        borrowPostId: selectedCell.postId,
+        substituteId,
+        paybackDate: d.date,
+        paybackPostId: substitutePost,
+      } : null
+      // 注定違規的組合不用試；其餘先用快速搜尋估改動格數（選定後套用時會再完整找一次）
+      const conflicts = input ? findSwapConflicts(input, posts) : []
+      const quick = input && conflicts.length === 0
+        ? resolveSwap(input, guards, posts, holidays, { maxDepth: 8, beamWidth: 60 })
+        : null
       return {
         day: d,
         spreadAfter,
         spreadBefore,
         delta: spreadAfter - spreadBefore,
-        hasNewViolation: newR2.length > 0,
-        substitutePost: d.assignments.find(a => a.guardId === substituteId)?.postId ?? null,
+        conflicts,
+        hasNewViolation: conflicts.length > 0,
+        changedCells: quick?.ok ? quick.changedCells ?? null : null,
+        substitutePost,
       }
     })
-  }, [selectedCell, substituteId, paybackCandidates, schedule, posts, guards])
+  }, [selectedCell, substituteId, paybackCandidates, schedule, posts, guards, holidays])
 
   const impact = useMemo(() => {
     if (!selectedCell || !substituteId) return null
@@ -204,7 +198,7 @@ export default function SwapDrawer(p: Props) {
     const haArr = Object.values(hoursAfter)
     const spreadBefore = Math.max(...hbArr) - Math.min(...hbArr)
     const spreadAfter = Math.max(...haArr) - Math.min(...haArr)
-    const newR2 = detectNewRule2(before, after)
+    const selected = scoredCandidates.find(c => c.day.date === paybackDate)
     return {
       requesterBefore: hoursBefore[selectedCell.guardId],
       requesterAfter: hoursAfter[selectedCell.guardId],
@@ -212,14 +206,49 @@ export default function SwapDrawer(p: Props) {
       substituteAfter: hoursAfter[substituteId],
       spreadBefore,
       spreadAfter,
-      newViolations: newR2,
+      newViolations: (selected?.conflicts ?? []).map(c => describeConflict(c, guards)),
     }
-  }, [selectedCell, substituteId, paybackDate, schedule, posts, guards])
+  }, [selectedCell, substituteId, paybackDate, schedule, posts, guards, scoredCandidates])
 
   const paybackPostId = (paybackDate && substituteId && selectedCell)
     ? getAssignment(schedule, paybackDate, substituteId)
     : null
-  const canApply = !!(selectedCell && substituteId && paybackDate && paybackPostId && !applying)
+  // 選定還班日後先完整求解一次，預覽改動格數；套用時直接用這個結果
+  const preview: SwapResult | null = useMemo(() => {
+    if (!selectedCell || !substituteId || !paybackDate || !paybackPostId) return null
+    return resolveSwap(
+      {
+        baseline: schedule,
+        borrowDate: selectedCell.date,
+        borrowerId: selectedCell.guardId,
+        borrowPostId: selectedCell.postId,
+        substituteId,
+        paybackDate,
+        paybackPostId,
+      },
+      guards, posts, holidays,
+    )
+  }, [selectedCell, substituteId, paybackDate, paybackPostId, schedule, guards, posts, holidays])
+
+  // 這組不行時，改找同一天借班的其他代班人／還班日
+  const suggestions = useMemo(() => {
+    if (!selectedCell || !preview || preview.ok) return []
+    if (preview.reason !== 'no_solution' && preview.reason !== 'locked_conflict') return []
+    return findSwapSuggestions(
+      {
+        baseline: schedule,
+        borrowDate: selectedCell.date,
+        borrowerId: selectedCell.guardId,
+        borrowPostId: selectedCell.postId,
+      },
+      guards, posts, holidays, 3,
+      date => !isPastDate(date),
+    )
+    // isPastDate 只依 schedule 與 now，已涵蓋在 schedule 內
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preview, selectedCell, schedule, guards, posts, holidays])
+
+  const canApply = !!(selectedCell && substituteId && paybackDate && paybackPostId && preview?.ok && !applying)
 
   const spreadVerdict: 'ok' | 'same' | 'warn' | 'bad' | null = !impact ? null
     : impact.spreadAfter < impact.spreadBefore ? 'ok'
@@ -228,25 +257,12 @@ export default function SwapDrawer(p: Props) {
 
   const hasNewViolation = !!impact && impact.newViolations.length > 0
 
-  async function handleApply() {
+  function handleApply() {
     if (!selectedCell || !substituteId || !paybackDate || !paybackPostId) return
     setApplying(true)
     setFailMessage(null)
-    setSuggestions([])
     try {
-      const result = resolveSwap(
-        {
-          baseline: schedule,
-          borrowDate: selectedCell.date,
-          borrowerId: selectedCell.guardId,
-          borrowPostId: selectedCell.postId,
-          substituteId,
-          paybackDate,
-          paybackPostId,
-        },
-        guards, posts, holidays,
-      )
-      if (result.ok && result.schedule) {
+      if (preview?.ok && preview.schedule) {
         const record = makeSwapRequest({
           baseline: schedule,
           borrowDate: selectedCell.date,
@@ -256,22 +272,10 @@ export default function SwapDrawer(p: Props) {
           paybackDate,
           paybackPostId,
         })
-        onApply(result.schedule, record)
+        onApply(preview.schedule, record)
         setSelectedCell(null)
       } else {
-        setFailMessage(result.message ?? '無法套用調班')
-        if (result.reason === 'no_solution') {
-          const sugg = findSwapSuggestions(
-            {
-              baseline: schedule,
-              borrowDate: selectedCell.date,
-              borrowerId: selectedCell.guardId,
-              borrowPostId: selectedCell.postId,
-            },
-            guards, posts, holidays,
-          )
-          setSuggestions(sugg)
-        }
+        setFailMessage(preview?.message ?? '無法套用調班')
       }
     } finally {
       setApplying(false)
@@ -348,28 +352,32 @@ export default function SwapDrawer(p: Props) {
                   ) : (
                     <div className="payback-list" style={{ maxHeight: 220 }}>
                       {(() => {
-                        const minSpread = Math.min(...scoredCandidates.map(s => s.spreadAfter))
+                        const counts = scoredCandidates
+                          .map(s => s.changedCells)
+                          .filter((n): n is number => n !== null)
+                        const minChanged = counts.length ? Math.min(...counts) : null
                         return scoredCandidates.map(s => {
                           const p = s.substitutePost
-                          const isBest = s.spreadAfter === minSpread && !s.hasNewViolation
+                          const isBest = minChanged !== null && s.changedCells === minChanged
                           return (
                             <div
                               key={s.day.date}
                               className={`payback-row ${paybackDate === s.day.date ? 'active' : ''}`}
-                              onClick={() => setPaybackDate(s.day.date)}
+                              style={s.hasNewViolation ? { opacity: 0.55 } : undefined}
+                              title={s.hasNewViolation ? s.conflicts.map(c => describeConflict(c, guards)).join('\n') : undefined}
+                              onClick={() => { setPaybackDate(s.day.date); setFailMessage(null) }}
                             >
                               <span className="d">{s.day.date.slice(5)} {dowLabelOf(s.day.date)}</span>
                               <span style={{ fontSize: 11, color: 'var(--ink-3)', display: 'flex', alignItems: 'center', gap: 6 }}>
                                 {s.day.isHoliday ? '假日 · ' : ''}
                                 {s.hasNewViolation ? (
-                                  <span style={{ color: 'var(--danger)', fontWeight: 600 }}>⚠ 觸發違規</span>
-                                ) : (
+                                  <span style={{ color: 'var(--danger)', fontWeight: 600 }}>⚠ 這組本身會違規</span>
+                                ) : s.changedCells !== null ? (
                                   <>
-                                    差距 <span className="mono" style={{
-                                      color: s.delta < 0 ? 'var(--ok)' : s.delta > 0 ? 'var(--warn)' : 'var(--ink-3)',
-                                      fontWeight: 600,
-                                    }}>{s.delta > 0 ? '+' : ''}{s.delta}h</span>
+                                    改 <span className="mono" style={{ fontWeight: 600, color: 'var(--ink-2)' }}>{s.changedCells}</span> 格
                                   </>
+                                ) : (
+                                  <span style={{ color: 'var(--warn)' }}>較難調整</span>
                                 )}
                                 {isBest && !s.hasNewViolation && (
                                   <span style={{
@@ -400,7 +408,11 @@ export default function SwapDrawer(p: Props) {
                   <div className="impact-head">
                     調班影響預覽
                     {hasNewViolation ? (
-                      <span className="verdict bad">觸發 {impact.newViolations.length} 筆新違規</span>
+                      <span className="verdict bad">這組本身會違規</span>
+                    ) : preview && !preview.ok ? (
+                      <span className="verdict bad">找不到調法</span>
+                    ) : preview?.ok ? (
+                      <span className="verdict ok">改動 {preview.changedCells} 格・零新增違規</span>
                     ) : spreadVerdict === 'ok' ? (
                       <span className="verdict ok">工時更平均</span>
                     ) : spreadVerdict === 'warn' ? (
@@ -454,6 +466,16 @@ export default function SwapDrawer(p: Props) {
                         {impact.spreadAfter - impact.spreadBefore}h
                       </span>
                     </div>
+                    {preview?.ok && preview.changedCells !== undefined && (
+                      <div className="impact-row">
+                        <span className="lbl">班表改動</span>
+                        <span style={{ fontSize: 11 }}>
+                          借班、還班 4 格
+                          {preview.changedCells > 4 ? `，另外為了守住規則調整其他 ${preview.changedCells - 4} 格` : '，其他人的班都不動'}
+                        </span>
+                        <span />
+                      </div>
+                    )}
                     {!paybackDate && (
                       <div className="impact-row" style={{ color: 'var(--ink-3)', fontStyle: 'italic' }}>
                         <span className="lbl">還班日</span>
@@ -465,10 +487,10 @@ export default function SwapDrawer(p: Props) {
 
                   {hasNewViolation && (
                     <div className="impact-warn">
-                      <div className="title">⚠ 此調班會觸發新違規</div>
+                      <div className="title">⚠ 這組調班本身就會違規，怎麼調都救不回來</div>
                       <ul>
                         {impact.newViolations.map((v, i) => (
-                          <li key={i}><strong>規則 2・同一哨點連兩天</strong>：{v}</li>
+                          <li key={i}>{v}</li>
                         ))}
                       </ul>
                     </div>
@@ -476,14 +498,21 @@ export default function SwapDrawer(p: Props) {
                 </div>
               )}
 
-              {failMessage && (
+              {(failMessage || (preview && !preview.ok && preview.reason !== 'locked_conflict')) && (
                 <div className="impact-block">
                   <div className="impact-warn">
-                    <div className="title">⚠ 套用失敗</div>
-                    <div style={{ fontSize: 12 }}>{failMessage}</div>
+                    <div className="title">⚠ 無法套用</div>
+                    <div style={{ fontSize: 12 }}>{failMessage ?? preview?.message}</div>
+                  </div>
+                </div>
+              )}
+
+              {suggestions.length > 0 && (
+                <div className="impact-block">
+                  <div className="impact-warn">
                     {suggestions.length > 0 && (
                       <>
-                        <div className="title" style={{ marginTop: 8 }}>可行的替代組合：</div>
+                        <div className="title">可行的替代組合：</div>
                         <ul>
                           {suggestions.map((s, i) => (
                             <li key={i} style={{ cursor: 'pointer' }} onClick={() => {
@@ -494,6 +523,7 @@ export default function SwapDrawer(p: Props) {
                               <strong>{guards.find(g => g.id === s.substituteId)?.name}</strong>
                               {' · 還班 '}<span className="mono">{s.paybackDate.slice(5)}</span>
                               {' · '}<span className="mono">{s.paybackPostId}</span> 哨
+                              {' · 改 '}<span className="mono">{s.changedCells}</span> 格
                             </li>
                           ))}
                         </ul>
