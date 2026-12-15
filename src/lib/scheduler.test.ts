@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
-import { generateSchedule, applyTyphoonDay } from './scheduler'
+import { generateSchedule, applyTyphoonDay, type LockedCells } from './scheduler'
 import { validateSchedule } from './validator'
-import type { Guard, Post, DaySchedule } from '../types'
+import type { Guard, Post, PostId, DaySchedule, MonthSchedule } from '../types'
 
 const GUARDS: Guard[] = [
   { id: 'G1', name: '王大明', active: true },
@@ -73,6 +73,59 @@ describe('generateSchedule — 2025 年 1 月（無額外假日）', () => {
   it('規則 5（時數平衡）：最大差距 ≤ 12h', () => {
     const v = validateSchedule(schedule, POSTS, GUARD_IDS)
     expect(v.filter(x => x.type === 'hours_imbalance')).toHaveLength(0)
+  })
+})
+
+// ─── 排完後小修 ───────────────────────────────────────────────────────────────
+
+/** 兩份班表有幾格不同 */
+function changedCells(a: MonthSchedule, b: MonthSchedule): { date: string; guardId: string; from: PostId | null }[] {
+  const out: { date: string; guardId: string; from: PostId | null }[] = []
+  a.days.forEach((d, t) =>
+    d.assignments.forEach((x, j) => {
+      const y = b.days[t].assignments[j]
+      if (x.postId !== y.postId) out.push({ date: d.date, guardId: y.guardId, from: y.postId })
+    })
+  )
+  return out
+}
+
+const postsOfDay = (d: DaySchedule) => d.assignments.map((a) => a.postId ?? '-').sort().join('')
+
+describe('generateSchedule：排完後小修', () => {
+  // 只試 3 次：挑出來的最好一版還有違規，小修才會出手
+  const opts = { attempts: 3, seed: 1 }
+  const raw = generateSchedule(2026, 12, GUARDS, POSTS, [], { ...opts, polish: false })
+  const polished = generateSchedule(2026, 12, GUARDS, POSTS, [], opts)
+
+  it('沒小修的那版有違規，小修後六條規則全過', () => {
+    expect(validateSchedule(raw, POSTS, GUARD_IDS).length).toBeGreaterThan(0)
+    expect(validateSchedule(polished, POSTS, GUARD_IDS)).toEqual([])
+  })
+
+  it('只做同日對調：每天站的哨點不變，只換人；改的格子很少', () => {
+    polished.days.forEach((d, t) => expect(postsOfDay(d), d.date).toBe(postsOfDay(raw.days[t])))
+    const changed = changedCells(polished, raw)
+    expect(changed.length).toBeGreaterThan(0)
+    expect(changed.length).toBeLessThanOrEqual(12)
+  })
+
+  it('鎖定的格子不會被對調', () => {
+    // 把剛才小修動到的格子鎖成原值，再排一次：小修只能動別的格子
+    const locks: LockedCells = {}
+    for (const c of changedCells(polished, raw)) (locks[c.date] ??= {})[c.guardId] = c.from
+    const lockedRaw = generateSchedule(2026, 12, GUARDS, POSTS, [], { ...opts, polish: false, lockedCells: locks })
+    const lockedPolished = generateSchedule(2026, 12, GUARDS, POSTS, [], { ...opts, lockedCells: locks })
+    expect(changedCells(lockedPolished, lockedRaw).length).toBeGreaterThan(0) // 確實有小修
+    for (const [date, byGuard] of Object.entries(locks)) {
+      const day = lockedPolished.days.find((d) => d.date === date)!
+      for (const [gid, post] of Object.entries(byGuard)) {
+        expect(day.assignments.find((a) => a.guardId === gid)!.postId, `${date} ${gid}`).toBe(post)
+      }
+    }
+    expect(validateSchedule(lockedPolished, POSTS, GUARD_IDS).length).toBeLessThanOrEqual(
+      validateSchedule(lockedRaw, POSTS, GUARD_IDS).length
+    )
   })
 })
 
