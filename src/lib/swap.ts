@@ -15,6 +15,7 @@
  */
 
 import type { MonthSchedule, Guard, Post, PostId, SwapRequest } from '../types'
+import type { MonthContext } from './scheduler'
 import {
   buildGridContext,
   findFixedConflicts,
@@ -34,6 +35,11 @@ export interface SwapInput {
   substituteId: string
   paybackDate: string
   paybackPostId: PostId
+  /**
+   * 上個月月底的狀態（buildCarryOver(上個月班表)）。有傳時，調班也會擋下
+   * 「跟上月底接起來才違規」的改法，跟畫面上的驗證一致；沒有上月班表就省略。
+   */
+  carryIn?: MonthContext
 }
 
 export type SwapFailReason =
@@ -56,7 +62,8 @@ export interface SwapResult {
 
 const DOW_LABEL = ['日', '一', '二', '三', '四', '五', '六']
 
-function md(date: string): string {
+function md(date: string | undefined): string {
+  if (!date) return '上個月'
   return `${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`
 }
 
@@ -67,11 +74,11 @@ export function describeConflict(c: SwapConflict, guards: Guard[]): string {
     case 1:
       return `${name} 到 ${md(c.date)} 會連續上班 7 天`
     case 2:
-      return `${name} ${md(c.prevDate!)}、${md(c.date)} 連兩天站 ${c.postId} 哨`
+      return `${name} ${md(c.prevDate)}、${md(c.date)} 連兩天站 ${c.postId} 哨`
     case 3:
-      return `${name} 假日班 ${md(c.prevDate!)}、${md(c.date)} 都排在星期${DOW_LABEL[c.dow!]}`
+      return `${name} 假日班 ${md(c.prevDate)}、${md(c.date)} 都排在星期${DOW_LABEL[c.dow!]}`
     case 4:
-      return `${name} 假日班 ${md(c.prevDate!)}、${md(c.date)} 都站 ${c.postId} 哨`
+      return `${name} 假日班 ${md(c.prevDate)}、${md(c.date)} 都站 ${c.postId} 哨`
   }
 }
 
@@ -97,7 +104,7 @@ function prepare(
     return { ok: false, reason: 'invalid_lock', message: '借班日與還班日必須是本月中不同的兩天' }
   }
 
-  const ctx = buildGridContext(baseline, posts)
+  const ctx = buildGridContext(baseline, posts, input.carryIn)
   const { G, guardIds } = ctx
   const rj = guardIds.indexOf(borrowerId)
   const sj = guardIds.indexOf(substituteId)
@@ -260,7 +267,7 @@ export function findSwapSuggestions(
   isAllowedPayback: (date: string) => boolean = () => true
 ): SwapSuggestion[] {
   const found: SwapSuggestion[] = []
-  const { baseline, borrowDate, borrowerId, borrowPostId } = partial
+  const { baseline, borrowDate, borrowerId, borrowPostId, carryIn } = partial
   const borrowHours = posts.find((p) => p.id === borrowPostId)?.hours
   if (!borrowHours) return []
 
@@ -284,7 +291,7 @@ export function findSwapSuggestions(
 
       const input: SwapInput = {
         baseline, borrowDate, borrowerId, borrowPostId,
-        substituteId: sub.id, paybackDate: d.date, paybackPostId,
+        substituteId: sub.id, paybackDate: d.date, paybackPostId, carryIn,
       }
       // 建議要試很多組，只用快速搜尋
       const result = resolveSwap(input, guards, posts, holidays, QUICK_SEARCH)

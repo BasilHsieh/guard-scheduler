@@ -9,9 +9,11 @@
  *      「違規不比原表多」且「跟原表差最少格」的版本。
  *
  * 這裡的規則計算必須跟 validator.ts 一致：分數為 0 ⇔ validateSchedule 回傳空陣列。
+ * 跨月也一樣：buildGridContext 收到的 carryIn 要跟傳給 validateSchedule 的是同一份。
  */
 
 import type { MonthSchedule, Post, PostId } from '../types'
+import type { MonthContext } from './scheduler'
 
 export const POST_IDS: PostId[] = ['A', 'B', 'C', 'D', 'E', 'F', 'G']
 const POST_INDEX: Record<PostId, number> = { A: 0, B: 1, C: 2, D: 3, E: 4, F: 5, G: 6 }
@@ -29,6 +31,21 @@ export interface GridContext {
   dow: number[]
   hoursByPost: number[]
   base: Int8Array
+  /**
+   * 跨月銜接（上月底的狀態），每人一格，順序同 guardIds。沒有上月班表時全是「無限制」：
+   *   carryStreak  上月底連上幾天（0）
+   *   carryPrev    上月最後一天的哨點（OFF）
+   *   carryHolDow  上月最後一次假日 F/G 班的星期（-1）
+   *   carryHolPost 上月最後一次假日 F/G 班的哨點（OFF）
+   *   carryHolDate 上月最後一次假日 F/G 班的日期（null；只用來寫說明）
+   */
+  carryStreak: number[]
+  carryPrev: number[]
+  carryHolDow: number[]
+  carryHolPost: number[]
+  carryHolDate: (string | null)[]
+  /** 上月最後一天的日期（只用來寫說明） */
+  prevMonthLastDate: string
 }
 
 export function postIndex(p: PostId | null | undefined): number {
@@ -39,7 +56,13 @@ export function postIdOf(idx: number): PostId | null {
   return idx === OFF ? null : POST_IDS[idx]
 }
 
-export function buildGridContext(schedule: MonthSchedule, posts: Post[]): GridContext {
+function dayBefore(date: string): string {
+  const d = new Date(date + 'T00:00:00')
+  d.setDate(d.getDate() - 1)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+export function buildGridContext(schedule: MonthSchedule, posts: Post[], carryIn?: MonthContext): GridContext {
   const guardIds: string[] = []
   const seen = new Set<string>()
   for (const d of schedule.days) {
@@ -59,15 +82,22 @@ export function buildGridContext(schedule: MonthSchedule, posts: Post[]): GridCo
     }
   })
   const hoursByPost = POST_IDS.map((id) => posts.find((p) => p.id === id)?.hours ?? 0)
+  const dates = schedule.days.map((d) => d.date)
   return {
     D,
     G,
     guardIds,
-    dates: schedule.days.map((d) => d.date),
+    dates,
     isHoliday: schedule.days.map((d) => d.isHoliday),
     dow: schedule.days.map((d) => new Date(d.date).getDay()),
     hoursByPost,
     base,
+    carryStreak: guardIds.map((id) => carryIn?.consecutive[id] ?? 0),
+    carryPrev: guardIds.map((id) => postIndex(carryIn?.lastPost[id])),
+    carryHolDow: guardIds.map((id) => carryIn?.lastHolidayDow[id] ?? -1),
+    carryHolPost: guardIds.map((id) => postIndex(carryIn?.lastHolidayPost[id])),
+    carryHolDate: guardIds.map((id) => carryIn?.lastHolidayDate?.[id] ?? null),
+    prevMonthLastDate: dates.length ? dayBefore(dates[0]) : '',
   }
 }
 
@@ -84,10 +114,11 @@ export function scoreCells(ctx: GridContext, cells: Int8Array): number {
   const counts = new Int16Array(7 * G)
 
   for (let j = 0; j < G; j++) {
-    let streak = 0
-    let prev = OFF
-    let lastHolDow = -1
-    let lastHolPost = OFF
+    // 從上月底的狀態接著算（沒有上月班表時就是 0 / OFF / -1）
+    let streak = ctx.carryStreak[j]
+    let prev = ctx.carryPrev[j]
+    let lastHolDow = ctx.carryHolDow[j]
+    let lastHolPost = ctx.carryHolPost[j]
     for (let i = 0; i < D; i++) {
       const p = cells[i * G + j]
       if (p === OFF) {
@@ -150,6 +181,7 @@ export interface FixedConflict {
 /**
  * 找出「怎麼修都救不回來」的違規：牽涉的格子全都不能改（鎖定的 4 格或已過去的日子），
  * 而且至少有一格是這次調班改的（原表本來就有的違規不算在這次調班頭上）。
+ * 上個月的班一律視為不能改、也不是這次調班改的。
  */
 export function findFixedConflicts(
   ctx: GridContext,
@@ -162,7 +194,8 @@ export function findFixedConflicts(
 
   for (let j = 0; j < G; j++) {
     // 規則 1：連續 7 個上班日全都不能改，且其中有這次調班改的格子
-    let run = 0
+    // （月初接著上月底的連續天數算；上月的格子不能改、也不算這次改的）
+    let run = ctx.carryStreak[j]
     for (let i = 0; i < D; i++) {
       const k = i * G + j
       if (cells[k] === OFF || !fixed[k]) {
@@ -172,7 +205,7 @@ export function findFixedConflicts(
       run++
       if (run < 7) continue
       let touched = false
-      for (let t = i - 6; t <= i; t++) if (changed[t * G + j]) touched = true
+      for (let t = Math.max(0, i - 6); t <= i; t++) if (changed[t * G + j]) touched = true
       if (touched) out.push({ rule: 1, guardId: guardIds[j], date: dates[i] })
     }
 
@@ -181,20 +214,27 @@ export function findFixedConflicts(
       const p = cells[k]
       if (p === OFF || !fixed[k]) continue
 
-      // 規則 2：跟前一天同哨，兩格都不能改
+      // 規則 2：跟前一天同哨，兩格都不能改（1 日跟上月最後一天比）
       if (i > 0) {
         const kp = (i - 1) * G + j
         if (cells[kp] === p && fixed[kp] && (changed[k] || changed[kp])) {
           out.push({ rule: 2, guardId: guardIds[j], date: dates[i], prevDate: dates[i - 1], postId: postIdOf(p)! })
         }
+      } else if (ctx.carryPrev[j] === p && changed[k]) {
+        out.push({ rule: 2, guardId: guardIds[j], date: dates[i], prevDate: ctx.prevMonthLastDate, postId: postIdOf(p)! })
       }
 
       // 規則 3、4：假日 F/G 跟上一次假日 F/G 比；中間任何一個假日格可以改就不算注定
+      // 本月往前都沒有假日 F/G 班時，跟上月最後一次比
       if (isHoliday[i] && (p === F_IDX || p === G_IDX)) {
+        let resolved = false
         for (let t = i - 1; t >= 0; t--) {
           if (!isHoliday[t]) continue
           const kt = t * G + j
-          if (!fixed[kt]) break
+          if (!fixed[kt]) {
+            resolved = true
+            break
+          }
           const q = cells[kt]
           if (q !== F_IDX && q !== G_IDX) continue
           if (changed[k] || changed[kt]) {
@@ -205,7 +245,18 @@ export function findFixedConflicts(
               out.push({ rule: 4, guardId: guardIds[j], date: dates[i], prevDate: dates[t], postId: postIdOf(p)! })
             }
           }
+          resolved = true
           break
+        }
+        const q = ctx.carryHolPost[j]
+        if (!resolved && q !== OFF && changed[k]) {
+          const prevDate = ctx.carryHolDate[j] ?? undefined
+          if (ctx.carryHolDow[j] === dow[i]) {
+            out.push({ rule: 3, guardId: guardIds[j], date: dates[i], prevDate, dow: dow[i] })
+          }
+          if (q === p) {
+            out.push({ rule: 4, guardId: guardIds[j], date: dates[i], prevDate, postId: postIdOf(p)! })
+          }
         }
       }
     }

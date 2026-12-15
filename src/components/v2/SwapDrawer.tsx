@@ -6,6 +6,7 @@ import {
   resolveSwap, makeSwapRequest, findSwapSuggestions, findSwapConflicts, describeConflict,
   type SwapInput, type SwapResult,
 } from '../../lib/swap'
+import type { MonthContext } from '../../lib/scheduler'
 
 interface SelectedCell {
   guardId: string
@@ -18,6 +19,8 @@ interface Props {
   guards: Guard[]
   posts: Post[]
   holidays: string[]
+  /** 上個月月底的狀態；有上月班表時傳入，調班才會擋下跟上月底接起來的違規 */
+  carryIn?: MonthContext
   selectedCell: SelectedCell | null
   setSelectedCell: (c: SelectedCell | null) => void
   simulatedToday?: { year: number; month: number; dom: number } | null
@@ -78,7 +81,7 @@ function calcHours(schedule: MonthSchedule, posts: Post[], guards: Guard[]): Rec
 
 export default function SwapDrawer(p: Props) {
   const {
-    schedule, guards, posts, holidays,
+    schedule, guards, posts, holidays, carryIn,
     selectedCell, setSelectedCell, simulatedToday,
     onApply, onPreviewChange,
   } = p
@@ -169,6 +172,7 @@ export default function SwapDrawer(p: Props) {
         substituteId,
         paybackDate: d.date,
         paybackPostId: substitutePost,
+        carryIn,
       } : null
       // 注定違規的組合不用試；其餘先用快速搜尋估改動格數（選定後套用時會再完整找一次）
       const conflicts = input ? findSwapConflicts(input, posts) : []
@@ -186,7 +190,7 @@ export default function SwapDrawer(p: Props) {
         substitutePost,
       }
     })
-  }, [selectedCell, substituteId, paybackCandidates, schedule, posts, guards, holidays])
+  }, [selectedCell, substituteId, paybackCandidates, schedule, posts, guards, holidays, carryIn])
 
   const impact = useMemo(() => {
     if (!selectedCell || !substituteId) return null
@@ -225,10 +229,11 @@ export default function SwapDrawer(p: Props) {
         substituteId,
         paybackDate,
         paybackPostId,
+        carryIn,
       },
       guards, posts, holidays,
     )
-  }, [selectedCell, substituteId, paybackDate, paybackPostId, schedule, guards, posts, holidays])
+  }, [selectedCell, substituteId, paybackDate, paybackPostId, schedule, guards, posts, holidays, carryIn])
 
   // 這組不行時，改找同一天借班的其他代班人／還班日
   const suggestions = useMemo(() => {
@@ -240,13 +245,14 @@ export default function SwapDrawer(p: Props) {
         borrowDate: selectedCell.date,
         borrowerId: selectedCell.guardId,
         borrowPostId: selectedCell.postId,
+        carryIn,
       },
       guards, posts, holidays, 3,
       date => !isPastDate(date),
     )
     // isPastDate 只依 schedule 與 now，已涵蓋在 schedule 內
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [preview, selectedCell, schedule, guards, posts, holidays])
+  }, [preview, selectedCell, schedule, guards, posts, holidays, carryIn])
 
   const canApply = !!(selectedCell && substituteId && paybackDate && paybackPostId && preview?.ok && !applying)
 

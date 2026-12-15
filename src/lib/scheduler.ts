@@ -5,12 +5,21 @@ import type { Guard, Post, DaySchedule, MonthSchedule, Assignment, PostId } from
 /**
  * 跨月銜接資料：上個月最後一天結束時每人的狀態。
  * 若省略，視為全部歸零（月初無任何限制）。
+ *
+ * 排班（generateSchedule）、驗證（validateSchedule）、調班計分（swapRepair）
+ * 三處都吃同一份，用 buildCarryOver(上個月班表) 產生。
  */
 export interface MonthContext {
+  /** 上月底連續上了幾天班（最後一天休 → 0） */
   consecutive: Record<string, number>
+  /** 上月最後一天站的哨點（最後一天休 → null） */
   lastPost: Record<string, PostId | null>
+  /** 上月最後一次假日 F/G 班是星期幾 */
   lastHolidayDow: Record<string, number | null>
+  /** 上月最後一次假日 F/G 班站哪一哨 */
   lastHolidayPost: Record<string, PostId | null>
+  /** 上月最後一次假日 F/G 班的日期（只用來寫違規說明，可省略） */
+  lastHolidayDate?: Record<string, string | null>
 }
 
 interface RuntimeState {
@@ -522,12 +531,18 @@ export function generateSchedule(
 
 // ─── 從上個月排班建立 carryOver（跨月銜接用） ───────────────────────────────
 
+/** 上一個月的 { year, month }（1 月 → 去年 12 月） */
+export function prevMonthOf(year: number, month: number): { year: number; month: number } {
+  return month === 1 ? { year: year - 1, month: 12 } : { year, month: month - 1 }
+}
+
 export function buildCarryOver(prev: MonthSchedule): MonthContext {
   const ctx: MonthContext = {
     consecutive: {},
     lastPost: {},
     lastHolidayDow: {},
     lastHolidayPost: {},
+    lastHolidayDate: {},
   }
 
   const guardIds = new Set<string>()
@@ -543,17 +558,15 @@ export function buildCarryOver(prev: MonthSchedule): MonthContext {
     }
     ctx.consecutive[id] = consec
 
-    // 最後一次上班的哨點
-    let lastPost: PostId | null = null
-    for (let i = prev.days.length - 1; i >= 0; i--) {
-      const a = prev.days[i].assignments.find((x) => x.guardId === id)
-      if (a?.postId) { lastPost = a.postId; break }
-    }
-    ctx.lastPost[id] = lastPost
+    // 上月最後一天的哨點（規則 2 只看「前一天」：最後一天休就沒有限制，
+    // 跟月內 applyDay「休息日把 lastPost 清成 null」一致）
+    const lastDay = prev.days[prev.days.length - 1]
+    ctx.lastPost[id] = lastDay?.assignments.find((x) => x.guardId === id)?.postId ?? null
 
     // 最後一次假日 F/G
     let holDow: number | null = null
     let holPost: PostId | null = null
+    let holDate: string | null = null
     for (let i = prev.days.length - 1; i >= 0; i--) {
       const d = prev.days[i]
       if (!d.isHoliday) continue
@@ -561,11 +574,13 @@ export function buildCarryOver(prev: MonthSchedule): MonthContext {
       if (a?.postId && (a.postId === 'F' || a.postId === 'G')) {
         holDow = dayOfWeek(d.date)
         holPost = a.postId
+        holDate = d.date
         break
       }
     }
     ctx.lastHolidayDow[id] = holDow
     ctx.lastHolidayPost[id] = holPost
+    ctx.lastHolidayDate![id] = holDate
   }
 
   return ctx

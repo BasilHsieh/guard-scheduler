@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
-import { generateSchedule } from './scheduler'
+import { generateSchedule, buildCarryOver, type MonthContext } from './scheduler'
 import { validateSchedule, calcMonthlyHours, calcPostCounts } from './validator'
-import type { Guard, Post, PostId } from '../types'
+import type { Guard, Post, PostId, MonthSchedule } from '../types'
 
 /**
  * 12 個月 benchmark：驗證新演算法的硬違規（規則 1-4）應為 0，
@@ -58,13 +58,18 @@ interface MonthStat {
   perPostSpreads: Record<PostId, number>
 }
 
+const HARD_TYPES = new Set(['consecutive_days', 'consecutive_post', 'holiday_day_alternation', 'holiday_post_alternation'])
+
 function analyzeMonth(year: number, month: number): MonthStat {
   const holidays = HOLIDAYS_2026[month] ?? []
   const schedule = generateSchedule(year, month, GUARDS, POSTS, holidays, { attempts: 1000, seed: 12345 })
-  const violations = validateSchedule(schedule, POSTS, GUARD_IDS)
+  return statOf(schedule, year, month)
+}
 
-  const hardTypes = new Set(['consecutive_days', 'consecutive_post', 'holiday_day_alternation', 'holiday_post_alternation'])
-  const hardCount = violations.filter((v) => hardTypes.has(v.type)).length
+function statOf(schedule: MonthSchedule, year: number, month: number, carryIn?: MonthContext): MonthStat {
+  const violations = validateSchedule(schedule, POSTS, GUARD_IDS, carryIn)
+
+  const hardCount = violations.filter((v) => HARD_TYPES.has(v.type)).length
 
   const hoursArr = GUARD_IDS.map((id) => calcMonthlyHours(id, schedule, POSTS))
   const hoursMin = Math.min(...hoursArr)
@@ -132,5 +137,52 @@ describe('benchmark：2026 全年 12 個月', () => {
 
   it('報告軟目標達成率（記錄用，不強制通過）', () => {
     expect(stats.length).toBe(12)
+  })
+})
+
+/**
+ * 連續 12 個月接續排（實際使用的方式）：每個月都接著上個月月底排，
+ * 驗證也接上個月（月初的連上天數、相鄰同哨、假日交替都跟上月底連起來算）。
+ * 1 月沒有上個月的班表，從零開始。
+ */
+describe('benchmark：2026 全年 12 個月接續排（跨月銜接）', () => {
+  const chain: MonthSchedule[] = []
+  const stats: MonthStat[] = []
+  let blindCrossMonth = 0
+  for (let m = 1; m <= 12; m++) {
+    const carry = m > 1 ? buildCarryOver(chain[m - 2]) : undefined
+    const s = generateSchedule(2026, m, GUARDS, POSTS, HOLIDAYS_2026[m] ?? [], { attempts: 1000, seed: 12345, carryOver: carry })
+    chain.push(s)
+    stats.push(statOf(s, 2026, m, carry))
+    // 對照：同一個月「不接上月」排出來的班表（修正前的做法），接上月檢查會抓到幾個跨月違規
+    if (carry) {
+      const blind = generateSchedule(2026, m, GUARDS, POSTS, HOLIDAYS_2026[m] ?? [], { attempts: 1000, seed: 12345 })
+      blindCrossMonth += validateSchedule(blind, POSTS, GUARD_IDS, carry).filter((v) => HARD_TYPES.has(v.type)).length
+    }
+  }
+
+  console.log('\n[接續排] 月份  | 硬違規 | 時數差 | ≤12h | 哨點 max | ≤1')
+  for (const s of stats) {
+    console.log(
+      `[接續排] ${s.month} | ${String(s.hardViolations).padStart(6)} | ${`${s.hoursSpread}h`.padStart(6)} | ${
+        s.hoursMeetsThreshold ? '✓' : '✗'
+      }    | ${String(s.postMaxSpread).padStart(8)} | ${s.postMeetsThreshold ? '✓' : '✗'}`
+    )
+  }
+  console.log(`[接續排] 硬違規 0：${stats.filter((s) => s.hardViolations === 0).length}/12 個月`)
+  console.log(`[接續排] 時數 ≤ 12h：${stats.filter((s) => s.hoursMeetsThreshold).length}/12 個月`)
+  console.log(`[接續排] 哨點 ≤ 1：${stats.filter((s) => s.postMeetsThreshold).length}/12 個月`)
+  console.log(`[對照] 每月各自排、不接上月：2–12 月月初共 ${blindCrossMonth} 個跨月硬違規（修正前畫面看不到）\n`)
+
+  it('每個月都排得出來（接上月後不會無解）', () => {
+    for (const s of chain) expect(s.days.length, `${s.year}-${s.month} 無解`).toBeGreaterThan(0)
+  })
+
+  it('硬違規（規則 1-4，含跨月）：全部月份必須為 0', () => {
+    for (const s of stats) expect(s.hardViolations, `${s.month} 出現硬違規`).toBe(0)
+  })
+
+  it('修正前的做法確實會留下跨月違規（確認這組基準測得到問題）', () => {
+    expect(blindCrossMonth).toBeGreaterThan(0)
   })
 })
