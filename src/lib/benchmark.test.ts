@@ -229,3 +229,37 @@ describe('benchmark：2026 全年 12 個月接續排（跨月銜接）', () => {
     expect(blindCrossMonth).toBeGreaterThan(0)
   })
 })
+
+/**
+ * 多組種子接續排：同一套做法換 12 組隨機種子，各自接續排 2026 全年（共 144 個月）。
+ * 「假日班先排」之前，排完再小修也只有 133/144 個月哨點差 ≤1：沒達標的月份全是假日 F 不平均
+ * （例：某人整月 F 3 次、別人 1 次），其中種子 2 的 10 月還整個月排不出來（空班表也算進了 133）。
+ */
+describe('benchmark：12 組種子 × 2026 全年接續排', () => {
+  const SEEDS = [12345, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+  const results: { seed: number; stat: MonthStat; empty: boolean }[] = []
+  for (const seed of SEEDS) {
+    let prev: MonthSchedule | undefined
+    for (let m = 1; m <= 12; m++) {
+      const carry = prev ? buildCarryOver(prev) : undefined
+      const s = generateSchedule(2026, m, GUARDS, POSTS, HOLIDAYS_2026[m] ?? [], { attempts: 1000, seed, carryOver: carry })
+      results.push({ seed, stat: statOf(s, 2026, m, carry), empty: s.days.length === 0 })
+      prev = s
+    }
+  }
+  const postOK = results.filter((r) => !r.empty && r.stat.postMeetsThreshold).length
+  console.log(`[多組種子] 哨點 ≤ 1：${postOK}/${results.length} 個月（假日班先排之前 133/144）`)
+
+  it('每個月都排得出來，硬違規 0、工時差 ≤12h', () => {
+    for (const r of results) {
+      const label = `種子 ${r.seed} ${r.stat.month}`
+      expect(r.empty, `${label} 排不出來`).toBe(false)
+      expect(r.stat.hardViolations, label).toBe(0)
+      expect(r.stat.hoursMeetsThreshold, `${label} 工時差 ${r.stat.hoursSpread}h`).toBe(true)
+    }
+  })
+
+  it('哨點差 ≤1：144 個月至少 142 個月達標', () => {
+    expect(postOK).toBeGreaterThanOrEqual(142)
+  })
+})
