@@ -1,5 +1,6 @@
 import type { Guard, Post, DaySchedule, MonthSchedule, Assignment, PostId } from '../types'
 import { buildGridContext, scoreCells, repairCells, postIdOf, type RepairOptions } from './swapRepair'
+import { planHolidayShifts, newPlanCache, type HolidayPlan, type PlanCache } from './holidayPlan'
 
 // ─── 型別 ────────────────────────────────────────────────────────────────────
 
@@ -95,13 +96,17 @@ void _shuffle
 //
 // 基礎配額 = ⌊總格數 / 人數⌋，把餘數按時數由高到低發給「目前多餘時數最少」者，
 // 確保每哨點 base ≤ 1 差距、總時數盡量平均。
+//
+// fixed：假日班已經先排好（見 holidayPlan.ts）時，假日哨直接用排好的次數，
+// 並且先算，平日哨的餘數再依「含假日班的預估時數」發，總時數才會平均。
 
 function calcTargetCounts(
   allDates: string[],
   holidays: string[],
   posts: Post[],
   guards: Guard[],
-  rng?: () => number
+  rng?: () => number,
+  fixed?: HolidayPlan['counts']
 ): Record<string, Record<PostId, number>> {
   const N = guards.length
   const targets: Record<string, Record<PostId, number>> = {}
@@ -111,8 +116,19 @@ function calcTargetCounts(
     projectedHours[g.id] = 0
   }
 
+  const isFixed = (p: Post) => fixed !== undefined && guards.every((g) => fixed[g.id]?.[p.id] !== undefined)
+  if (fixed) {
+    for (const post of posts.filter(isFixed)) {
+      for (const g of guards) {
+        targets[g.id][post.id] = fixed[g.id][post.id]!
+        projectedHours[g.id] += fixed[g.id][post.id]! * post.hours
+      }
+    }
+  }
+
   // 對齊 Python solver._build_targets：逐哨點依序處理，每次依「當下累積預估時數」配 extras
   for (const post of posts) {
+    if (fixed && isFixed(post)) continue
     const total = allDates.filter((d) =>
       post.type === 'holiday'
         ? holidays.includes(d) || isWeekend(d)
@@ -204,6 +220,7 @@ function eligibleGuards(
 //   hourGap   已上總時數比他人少 → 略加分（時數平均）
 //   streak    連續天數 → 略扣分（不要累到第 6 天）
 //   jitter    小幅隨機 → 打破平手、配合多次重試
+//   guide     照「假日班先排」的計畫（見 DayGuide）
 
 function scoreCandidate(
   g: Guard,
@@ -211,14 +228,41 @@ function scoreCandidate(
   state: RuntimeState,
   targets: Record<string, Record<PostId, number>>,
   avgHours: number,
-  rng: () => number
+  rng: () => number,
+  guide?: DayGuide
 ): number {
   // deficit 允許為負（已超過配額者扣分）—對齊 Python solver 的行為
   const deficit = targets[g.id][postId] - state.postCounts[g.id][postId]
   const hourGap = avgHours - state.totalHours[g.id]
   const streak = state.consecutive[g.id]
   const jitter = rng() * 0.05
-  return deficit * 9 + hourGap * 0.8 - streak * 0.7 + jitter
+  return deficit * 9 + hourGap * 0.8 - streak * 0.7 + jitter + (guide ? guideScore(g.id, postId, guide) : 0)
+}
+
+/**
+ * 假日班先排之後，逐日排班照計畫走：
+ *   planned      假日：這天每個假日哨排給誰。排到的人大幅加分；排在另一哨的人扣分，免得被先挑走。
+ *   restPenalty  平日：接下來要上假日班、再上下去會連上超過 6 天的人，今天上班扣分（讓他今天休）。
+ *                只剩今天能休的扣很多，還有幾天可以休的扣一點，越接近越多。
+ * 排不到計畫的人（例如他今天已經連上 6 天）就照一般分數挑別人，不會卡住。
+ */
+interface DayGuide {
+  planned?: Partial<Record<PostId, string>>
+  restPenalty?: Record<string, number>
+}
+
+const PLAN_BONUS = 1000
+const MUST_REST_PENALTY = 200
+const SHOULD_REST_PENALTY = 8
+
+function guideScore(guardId: string, postId: PostId, guide: DayGuide): number {
+  let s = 0
+  if (guide.planned) {
+    if (guide.planned[postId] === guardId) s += PLAN_BONUS
+    else if (Object.values(guide.planned).includes(guardId)) s -= PLAN_BONUS / 2
+  }
+  if (guide.restPenalty) s -= guide.restPenalty[guardId] ?? 0
+  return s
 }
 
 // ─── 日內 backtracking：為當天所有必要哨點找合法且最佳的指派 ──────────────────
@@ -236,7 +280,8 @@ function solveDay(
   targets: Record<string, Record<PostId, number>>,
   avgHours: number,
   rng: () => number,
-  locks?: Record<string, PostId | null>
+  locks?: Record<string, PostId | null>,
+  guide?: DayGuide
 ): DayResult | null {
   const used = new Set<string>()
   const chosen: { guardId: string; postId: PostId }[] = []
@@ -278,7 +323,7 @@ function solveDay(
 
     // 評分並降序排列候選人
     const scored = bestCandidates
-      .map((g) => ({ g, s: scoreCandidate(g, bestPost!, state, targets, avgHours, rng) }))
+      .map((g) => ({ g, s: scoreCandidate(g, bestPost!, state, targets, avgHours, rng, guide) }))
       .sort((a, b) => b.s - a.s)
 
     const nextRemaining = remainingPosts.filter((p) => p !== bestPost)
@@ -343,14 +388,28 @@ function attemptSchedule(
   holidays: string[],
   activeGuards: Guard[],
   posts: Post[],
-  targets: Record<string, Record<PostId, number>>,
+  staticTargets: Record<string, Record<PostId, number>>,
   carryOver: MonthContext | undefined,
   rng: () => number,
-  lockedCells?: LockedCells
+  lockedCells?: LockedCells,
+  planCache?: PlanCache
 ): DaySchedule[] | null {
-  const state = initState(activeGuards, targets, carryOver)
   const weekdayPostIds = posts.filter((p) => p.type === 'weekday').map((p) => p.id) as PostId[]
   const holidayPostIds = posts.filter((p) => p.type === 'holiday').map((p) => p.id) as PostId[]
+  const isHolidayDate = (d: string) => holidays.includes(d) || isWeekend(d)
+
+  // 假日班先排（見 holidayPlan.ts）：排得出來就照它定假日哨的次數、逐日照它挑人；排不出來照舊
+  const guardIds = activeGuards.map((g) => g.id)
+  const nextDates = nextMonthUntilSunday(allDates)
+  const plan = planCache
+    ? planHolidayShifts(allDates, nextDates, isHolidayDate, holidayPostIds, guardIds, carryOver, lockedCells, rng, planCache)
+    : null
+  const targets = plan
+    ? calcTargetCounts(allDates, holidays, posts, activeGuards, rng, plan.counts)
+    : staticTargets
+  const restAhead = plan ? buildRestAhead(allDates, nextDates, isHolidayDate, guardIds, plan) : null
+
+  const state = initState(activeGuards, targets, carryOver)
 
   const totalMonthHours = posts.reduce((s, p) => {
     const count = allDates.filter((d) =>
@@ -363,15 +422,80 @@ function attemptSchedule(
   const avgHoursTarget = totalMonthHours / activeGuards.length
 
   const days: DaySchedule[] = []
-  for (const date of allDates) {
-    const isHoliday = holidays.includes(date) || isWeekend(date)
+  for (let i = 0; i < allDates.length; i++) {
+    const date = allDates[i]
+    const isHoliday = isHolidayDate(date)
     const required = isHoliday ? holidayPostIds : weekdayPostIds
     const locks = lockedCells?.[date]
-    const result = solveDay(date, isHoliday, required, activeGuards, state, targets, avgHoursTarget, rng, locks)
+    let guide: DayGuide | undefined
+    if (plan && isHoliday) guide = { planned: plan.assign[date] }
+    if (restAhead && !isHoliday) guide = { restPenalty: restPenaltyOf(restAhead[i], state) }
+    const result = solveDay(date, isHoliday, required, activeGuards, state, targets, avgHoursTarget, rng, locks, guide)
     if (!result) return null
     days.push(applyDay(date, isHoliday, result, activeGuards, state, posts))
   }
   return days
+}
+
+/** 下個月 1 號到第一個週日（月底替下個月第一個週末預留休息用） */
+function nextMonthUntilSunday(allDates: string[]): string[] {
+  const out: string[] = []
+  const d = new Date(allDates[allDates.length - 1] + 'T00:00:00')
+  do {
+    d.setDate(d.getDate() + 1)
+    out.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`)
+  } while (d.getDay() !== 0)
+  return out
+}
+
+/**
+ * 平日替接下來的假日班預留休息：restAhead[第幾天][guardId] = { k, run }
+ *   k    從今天算起，還有幾個平日才輪到他下一段假日班（今天算 1）
+ *   run  那段假日班連著幾天
+ * 中間隔著一天他沒排的假日（那天本來就休）就不用預留，不列。
+ * 月底也看下個月第一個週末（plan.lookahead）：下個月 1 號前的平日也能休，算進 k。
+ */
+type RestAhead = Record<string, { k: number; run: number }>[]
+
+function buildRestAhead(
+  allDates: string[],
+  nextDates: string[],
+  isHolidayDate: (d: string) => boolean,
+  guardIds: string[],
+  plan: HolidayPlan
+): RestAhead {
+  const dates = [...allDates, ...nextDates]
+  const inMonth = (j: number) => j < allDates.length
+  const holidayAt = (j: number) =>
+    inMonth(j) ? isHolidayDate(dates[j]) : [0, 6].includes(dayOfWeek(dates[j]))
+  const works = (gid: string, j: number) =>
+    Object.values((inMonth(j) ? plan.assign : plan.lookahead)[dates[j]] ?? {}).includes(gid)
+  return allDates.map((date, i) => {
+    const out: Record<string, { k: number; run: number }> = {}
+    if (isHolidayDate(date)) return out
+    for (const gid of guardIds) {
+      for (let j = i + 1; j < dates.length; j++) {
+        if (!holidayAt(j)) continue
+        if (works(gid, j)) {
+          let run = 0
+          while (j + run < dates.length && works(gid, j + run)) run++
+          out[gid] = { k: j - i, run }
+        }
+        break
+      }
+    }
+    return out
+  })
+}
+
+function restPenaltyOf(ahead: RestAhead[number], state: RuntimeState): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const [gid, { k, run }] of Object.entries(ahead)) {
+    // 今天起每個平日都上、再接那段假日班，會連上幾天
+    if (state.consecutive[gid] + k + run <= 6) continue
+    out[gid] = k === 1 ? MUST_REST_PENALTY : SHOULD_REST_PENALTY / k
+  }
+  return out
 }
 
 // ─── 統計與品質比較 ──────────────────────────────────────────────────────────
@@ -469,6 +593,11 @@ export interface GenerateOptions {
    * 修不到就照原本那一版回傳。鎖定的格子不會被對調。
    */
   polish?: boolean
+  /**
+   * 假日班先排（預設開，見 holidayPlan.ts）。每次嘗試先把整個月的假日 F/G 班排好，
+   * 讓每人 F、G 次數各差 ≤1，月底兩種假日節奏的人數也盡量一半一半；再逐日排平日班。
+   */
+  planHolidays?: boolean
 }
 
 /** 排完後小修的搜尋範圍：最多對調 6 次、每層留 40 個版本（修得到多半幾毫秒，修不到約 0.1–0.2 秒） */
@@ -536,11 +665,12 @@ export function generateSchedule(
   const targets = calcTargetCounts(allDates, holidays, posts, activeGuards, targetsRng)
 
   let best: AttemptResult | null = null
+  const planCache: PlanCache | undefined = options.planHolidays === false ? undefined : newPlanCache()
 
   for (let i = 0; i < attempts; i++) {
     const rng = makeRng(baseSeed + i * 2654435761)
     const days = attemptSchedule(
-      allDates, holidays, activeGuards, posts, targets, options.carryOver, rng, options.lockedCells
+      allDates, holidays, activeGuards, posts, targets, options.carryOver, rng, options.lockedCells, planCache
     )
 
     if (!days) {
