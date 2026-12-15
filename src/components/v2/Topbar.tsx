@@ -16,6 +16,8 @@ interface Props {
   onNextMonth: () => void
   onExport: (fmt: 'csv' | 'xlsx' | 'json') => void
   onRegenerate: () => void
+  /** 國定假日還在載入時先不給產生排班 */
+  regenerateDisabled?: boolean
 }
 
 export default function Topbar(p: Props) {
@@ -56,7 +58,12 @@ export default function Topbar(p: Props) {
             <button onClick={p.onNextMonth} aria-label="下月"><Icon.Chevron dir="right" /></button>
           </div>
 
-          <button className="btn" onClick={p.onRegenerate} title="重新產生當月班表">
+          <button
+            className="btn"
+            onClick={p.onRegenerate}
+            disabled={p.regenerateDisabled}
+            title={p.regenerateDisabled ? '國定假日載入中，請稍候' : '重新產生當月班表'}
+          >
             <Icon.Play /> 產生排班
           </button>
 

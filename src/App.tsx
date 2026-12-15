@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
-import type { MonthSchedule, Guard, Post, PostId, SwapRequest } from './types'
+import type { MonthSchedule, Guard, Post, PostId, SwapRequest, CalendarData } from './types'
 import {
   getGuards, saveGuards,
   getPosts, savePosts,
-  getCalendar,
   getSchedule, saveSchedule,
   getSwapRequests, appendSwapRequest,
 } from './store'
 import { generateSchedule } from './lib/scheduler'
+import { loadCalendar, getUsableCachedCalendar, findHolidayMismatches } from './lib/calendar'
 import { validateSchedule, calcMonthlyHours, calcPostCounts, type Violation } from './lib/validator'
 import { getDevTestState, setDevTestState } from './lib/clock'
 import { ALL_POST_IDS } from './ui/constants'
@@ -55,6 +55,9 @@ export default function App() {
   const [swapRequests, setSwapRequestsState] = useState<SwapRequest[]>([])
   const [selectedCell, setSelectedCell] = useState<SelectedCell | null>(null)
   const [injectedViolations, setInjectedViolations] = useState<Violation[]>([])
+  // API 回來的國定假日（含失敗時的退路）；API 一次給一整年，所以換年份才重抓
+  const [loadedCalendar, setLoadedCalendar] = useState<CalendarData | null>(null)
+  const [calendarReloadKey, setCalendarReloadKey] = useState(0)
 
   const [view, setView] = useState<View>('matrix')
   const [theme, setTheme] = useState<Theme>('light')
@@ -78,6 +81,15 @@ export default function App() {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
   }, [theme])
+
+  // 載入國定假日：開啟時、換到別的年份時、按「重試」時
+  useEffect(() => {
+    let cancelled = false
+    loadCalendar(month.year).then(data => {
+      if (!cancelled) setLoadedCalendar(data)
+    })
+    return () => { cancelled = true }
+  }, [month.year, calendarReloadKey])
 
   // Load schedule when month changes
   useEffect(() => {
@@ -132,11 +144,15 @@ export default function App() {
     })
   }
 
+  function retryCalendar() {
+    setLoadedCalendar(null)
+    setCalendarReloadKey(k => k + 1)
+  }
+
   function onRegenerate() {
     const activeG = guards.filter(g => g.active)
-    if (activeG.length === 0) return
-    const cal = getCalendar(month.year)
-    const holidays = cal?.holidays ?? []
+    // 假日還在載入（第一次開、也沒有快取）時不排，免得補假被排成平日班
+    if (activeG.length === 0 || !calendar) return
     const result = generateSchedule(month.year, month.month, activeG, posts, holidays, {
       attempts: solverAttempts,
     })
@@ -180,8 +196,25 @@ export default function App() {
   }
 
   const activeGuards = guards.filter(g => g.active)
-  const cal = getCalendar(month.year)
-  const holidays = cal?.holidays ?? []
+  // API 還沒回來時先用上次存的；兩者都沒有就是 null（載入中）
+  const calendar: CalendarData | null =
+    loadedCalendar?.year === month.year ? loadedCalendar : getUsableCachedCalendar(month.year)
+  const holidays = calendar?.holidays ?? []
+  const holidaysMissing = calendar?.source === 'manual'
+  // 班表若是在還沒有假日資料時產生的（例如 12/25 被排成平日班），提醒重新產生
+  const holidayMismatches =
+    schedule && calendar && !holidaysMissing &&
+    schedule.year === month.year && schedule.month === month.month
+      ? findHolidayMismatches(schedule, calendar.holidays)
+      : []
+  const mismatchText = (shouldBeHoliday: boolean) =>
+    holidayMismatches
+      .filter(m => m.shouldBeHoliday === shouldBeHoliday)
+      .map(m => {
+        const name = calendar?.holidayNames[m.date]
+        return `${m.date.slice(5).replace('-', '/')}${name ? `（${name}）` : ''}`
+      })
+      .join('、')
 
   const hours: Record<string, number> = useMemo(() => {
     const h: Record<string, number> = {}
@@ -257,6 +290,7 @@ export default function App() {
         onNextMonth={onNextMonth}
         onExport={onExport}
         onRegenerate={onRegenerate}
+        regenerateDisabled={!calendar}
       />
 
       {page === 'settings' ? (
@@ -281,6 +315,33 @@ export default function App() {
                   {effSimulatedToday.year}-
                   {String(effSimulatedToday.month).padStart(2, '0')}-
                   {String(effSimulatedToday.dom).padStart(2, '0')}
+                </span>
+              </div>
+            )}
+
+            {!calendar && (
+              <div className="notice-banner info">
+                正在載入 {month.year} 年國定假日…
+              </div>
+            )}
+
+            {holidaysMissing && (
+              <div className="notice-banner warn" role="alert">
+                <span>
+                  ⚠ 沒載到 {month.year} 年國定假日（假日資料網站連不上，或還沒公布這一年）。
+                  目前只有週六、週日算假日，像國慶補假這種平日放假的日子會被排成平日班。
+                </span>
+                <button className="btn" onClick={retryCalendar}>重試</button>
+              </div>
+            )}
+
+            {holidayMismatches.length > 0 && (
+              <div className="notice-banner warn" role="alert">
+                <span>
+                  ⚠ 這個月的班表跟國定假日對不上：
+                  {mismatchText(true) && <>{mismatchText(true)} 在班表裡是平日班。</>}
+                  {mismatchText(false) && <>{mismatchText(false)} 在班表裡是假日班。</>}
+                  按上方「產生排班」重新產生就會套用（會蓋掉這個月已套用的調班）。
                 </span>
               </div>
             )}
