@@ -1,4 +1,5 @@
 import type { Guard, Post, DaySchedule, MonthSchedule, Assignment, PostId } from '../types'
+import { buildGridContext, scoreCells, repairCells, postIdOf, type RepairOptions } from './swapRepair'
 
 // ─── 型別 ────────────────────────────────────────────────────────────────────
 
@@ -461,6 +462,57 @@ export interface GenerateOptions {
    * 字典序比較中的一項軟目標（越少越好），達到「最小改動」的效果。
    */
   baseline?: MonthSchedule
+  /**
+   * 排完後小修（預設開）。逐日排的時候看不到整個月，接著上個月排時月初限制又多，
+   * 最好的一版偶爾還差一點（多半是某人某個平日哨多站 2 次）。這時從那一版出發，
+   * 只做「同一天兩個人對調」去修，改最少的格子；修到六條規則全過才採用，
+   * 修不到就照原本那一版回傳。鎖定的格子不會被對調。
+   */
+  polish?: boolean
+}
+
+/** 排完後小修的搜尋範圍：最多對調 6 次、每層留 40 個版本（修得到多半幾毫秒，修不到約 0.1–0.2 秒） */
+const POLISH_SEARCH: RepairOptions = { maxDepth: 6, beamWidth: 40 }
+
+/**
+ * 排完後小修：days 還沒全過規則時，只用同日對調修到全過（分數 0）。
+ * 分數跟 validateSchedule 同一套算法、接同一份上月狀態，所以修完一定零違規；
+ * 每天每個哨都還是有人站，上班、休假的人數也不變。修不到回傳原本的 days。
+ */
+function polishDays(
+  year: number,
+  month: number,
+  days: DaySchedule[],
+  posts: Post[],
+  carryOver: MonthContext | undefined,
+  lockedCells: LockedCells | undefined
+): DaySchedule[] {
+  const draft: MonthSchedule = { year, month, days, updatedAt: '' }
+  const ctx = buildGridContext(draft, posts, carryOver)
+  if (scoreCells(ctx, ctx.base) === 0) return days
+
+  const editable = new Uint8Array(ctx.D * ctx.G).fill(1)
+  if (lockedCells) {
+    days.forEach((d, i) => {
+      const locks = lockedCells[d.date]
+      if (!locks) return
+      ctx.guardIds.forEach((gid, j) => {
+        if (gid in locks) editable[i * ctx.G + j] = 0
+      })
+    })
+  }
+
+  const fixed = repairCells(ctx, ctx.base, editable, 0, POLISH_SEARCH)
+  if (!fixed) return days
+
+  const col = new Map(ctx.guardIds.map((gid, j) => [gid, j]))
+  return days.map((d, i) => ({
+    ...d,
+    assignments: d.assignments.map((a) => ({
+      guardId: a.guardId,
+      postId: postIdOf(fixed.cells[i * ctx.G + col.get(a.guardId)!]),
+    })),
+  }))
 }
 
 export function generateSchedule(
@@ -526,7 +578,11 @@ export function generateSchedule(
     return { year, month, days: [], updatedAt: new Date().toISOString() }
   }
 
-  return { year, month, days: best.days, updatedAt: new Date().toISOString() }
+  const days =
+    options.polish === false
+      ? best.days
+      : polishDays(year, month, best.days, posts, options.carryOver, options.lockedCells)
+  return { year, month, days, updatedAt: new Date().toISOString() }
 }
 
 // ─── 從上個月排班建立 carryOver（跨月銜接用） ───────────────────────────────

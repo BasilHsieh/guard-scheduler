@@ -135,8 +135,12 @@ describe('benchmark：2026 全年 12 個月', () => {
     }
   })
 
-  it('報告軟目標達成率（記錄用，不強制通過）', () => {
+  it('軟目標（規則 5–6）：12 個月都達標（工時差 ≤12h、每哨點差 ≤1）', () => {
     expect(stats.length).toBe(12)
+    for (const s of stats) {
+      expect(s.hoursMeetsThreshold, `${s.month} 工時差 ${s.hoursSpread}h`).toBe(true)
+      expect(s.postMeetsThreshold, `${s.month} 哨點差 ${s.postMaxSpread}`).toBe(true)
+    }
   })
 })
 
@@ -144,35 +148,61 @@ describe('benchmark：2026 全年 12 個月', () => {
  * 連續 12 個月接續排（實際使用的方式）：每個月都接著上個月月底排，
  * 驗證也接上個月（月初的連上天數、相鄰同哨、假日交替都跟上月底連起來算）。
  * 1 月沒有上個月的班表，從零開始。
+ *
+ * 每個月另外用同一份上月狀態、關掉「排完後小修」再排一次，對照小修前後。
  */
 describe('benchmark：2026 全年 12 個月接續排（跨月銜接）', () => {
   const chain: MonthSchedule[] = []
+  const raws: MonthSchedule[] = []
   const stats: MonthStat[] = []
+  const rawStats: MonthStat[] = []
+  const violationPairs: { month: string; raw: number; polished: number }[] = []
+  const changedCells: number[] = []
   let blindCrossMonth = 0
   for (let m = 1; m <= 12; m++) {
     const carry = m > 1 ? buildCarryOver(chain[m - 2]) : undefined
-    const s = generateSchedule(2026, m, GUARDS, POSTS, HOLIDAYS_2026[m] ?? [], { attempts: 1000, seed: 12345, carryOver: carry })
+    const holidays = HOLIDAYS_2026[m] ?? []
+    const opts = { attempts: 1000, seed: 12345, carryOver: carry }
+    const s = generateSchedule(2026, m, GUARDS, POSTS, holidays, opts)
+    const raw = generateSchedule(2026, m, GUARDS, POSTS, holidays, { ...opts, polish: false })
     chain.push(s)
+    raws.push(raw)
+    let changed = 0
+    s.days.forEach((d, t) =>
+      d.assignments.forEach((a, j) => {
+        if (a.postId !== raw.days[t].assignments[j].postId) changed++
+      })
+    )
+    changedCells.push(changed)
     stats.push(statOf(s, 2026, m, carry))
-    // 對照：同一個月「不接上月」排出來的班表（修正前的做法），接上月檢查會抓到幾個跨月違規
+    rawStats.push(statOf(raw, 2026, m, carry))
+    violationPairs.push({
+      month: `2026-${String(m).padStart(2, '0')}`,
+      raw: validateSchedule(raw, POSTS, GUARD_IDS, carry).length,
+      polished: validateSchedule(s, POSTS, GUARD_IDS, carry).length,
+    })
+    // 對照：同一個月「不接上月」排出來的班表（跨月銜接之前的做法），接上月檢查會抓到幾個跨月違規
     if (carry) {
-      const blind = generateSchedule(2026, m, GUARDS, POSTS, HOLIDAYS_2026[m] ?? [], { attempts: 1000, seed: 12345 })
+      const blind = generateSchedule(2026, m, GUARDS, POSTS, holidays, { attempts: 1000, seed: 12345 })
       blindCrossMonth += validateSchedule(blind, POSTS, GUARD_IDS, carry).filter((v) => HARD_TYPES.has(v.type)).length
     }
   }
 
-  console.log('\n[接續排] 月份  | 硬違規 | 時數差 | ≤12h | 哨點 max | ≤1')
-  for (const s of stats) {
+  console.log('\n[接續排] 月份    | 硬違規 | 時數差 | ≤12h | 哨點 max（小修前 → 後） | ≤1 | 小修改了幾格')
+  stats.forEach((s, i) => {
+    const before = rawStats[i].postMaxSpread
     console.log(
       `[接續排] ${s.month} | ${String(s.hardViolations).padStart(6)} | ${`${s.hoursSpread}h`.padStart(6)} | ${
         s.hoursMeetsThreshold ? '✓' : '✗'
-      }    | ${String(s.postMaxSpread).padStart(8)} | ${s.postMeetsThreshold ? '✓' : '✗'}`
+      }    | ${`${before} → ${s.postMaxSpread}`.padStart(22)} | ${s.postMeetsThreshold ? '✓' : '✗'}  | ${changedCells[i]}`
     )
-  }
+  })
+  const rawPostOK = rawStats.filter((s) => s.postMeetsThreshold).length
+  const postOK = stats.filter((s) => s.postMeetsThreshold).length
   console.log(`[接續排] 硬違規 0：${stats.filter((s) => s.hardViolations === 0).length}/12 個月`)
   console.log(`[接續排] 時數 ≤ 12h：${stats.filter((s) => s.hoursMeetsThreshold).length}/12 個月`)
-  console.log(`[接續排] 哨點 ≤ 1：${stats.filter((s) => s.postMeetsThreshold).length}/12 個月`)
-  console.log(`[對照] 每月各自排、不接上月：2–12 月月初共 ${blindCrossMonth} 個跨月硬違規（修正前畫面看不到）\n`)
+  console.log(`[接續排] 哨點 ≤ 1：${postOK}/12 個月（同樣的上月狀態、不小修：${rawPostOK}/12）`)
+  console.log(`[對照] 每月各自排、不接上月：2–12 月月初共 ${blindCrossMonth} 個跨月硬違規（跨月銜接之前畫面看不到）\n`)
 
   it('每個月都排得出來（接上月後不會無解）', () => {
     for (const s of chain) expect(s.days.length, `${s.year}-${s.month} 無解`).toBeGreaterThan(0)
@@ -180,6 +210,19 @@ describe('benchmark：2026 全年 12 個月接續排（跨月銜接）', () => {
 
   it('硬違規（規則 1-4，含跨月）：全部月份必須為 0', () => {
     for (const s of stats) expect(s.hardViolations, `${s.month} 出現硬違規`).toBe(0)
+  })
+
+  it('排完後小修：每個月的違規數都不比沒小修多，哨點達標月數不減', () => {
+    for (const p of violationPairs) expect(p.polished, `${p.month}`).toBeLessThanOrEqual(p.raw)
+    expect(postOK).toBeGreaterThanOrEqual(rawPostOK)
+  })
+
+  it('排完後小修只做同日對調、改得很少：每天站的哨點不變，每個月最多改 12 格（6 次對調）', () => {
+    const postsOf = (d: MonthSchedule['days'][number]) => d.assignments.map((a) => a.postId ?? '-').sort().join('')
+    chain.forEach((s, i) => {
+      s.days.forEach((d, t) => expect(postsOf(d), d.date).toBe(postsOf(raws[i].days[t])))
+      expect(changedCells[i], stats[i].month).toBeLessThanOrEqual(12)
+    })
   })
 
   it('修正前的做法確實會留下跨月違規（確認這組基準測得到問題）', () => {
