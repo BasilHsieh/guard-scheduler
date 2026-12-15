@@ -1,4 +1,5 @@
 import type { MonthSchedule, Post, PostId } from '../types'
+import type { MonthContext } from './scheduler'
 
 export type ViolationType =
   | 'consecutive_days'
@@ -39,7 +40,24 @@ function isHolidayDay(date: string, schedule: MonthSchedule): boolean {
   return day?.isHoliday ?? isWeekend(date)
 }
 
-export function validateSchedule(schedule: MonthSchedule, posts: Post[], guardIds: string[]): Violation[] {
+function md(date: string): string {
+  return `${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`
+}
+
+/**
+ * 跨月：carryIn 是上個月月底的狀態（buildCarryOver(上個月班表)）。
+ * 有傳時，規則 1–4 會接著上個月往下算：
+ *   規則 1  月初的連續天數加上上月底已連上的天數
+ *   規則 2  本月 1 日跟上月最後一天比
+ *   規則 3–4 本月第一次假日 F/G 班跟上月最後一次假日 F/G 班比
+ * 沒傳（例如第一個月、或上個月沒有班表）就只看本月，跟以前一樣。
+ */
+export function validateSchedule(
+  schedule: MonthSchedule,
+  posts: Post[],
+  guardIds: string[],
+  carryIn?: MonthContext
+): Violation[] {
   const violations: Violation[] = []
   const days = schedule.days
 
@@ -52,23 +70,30 @@ export function validateSchedule(schedule: MonthSchedule, posts: Post[], guardId
       const date = day.date
       const postId = assignment.postId
 
-      // 規則 1：連續上班不超過 6 天
+      // 規則 1：連續上班不超過 6 天（從本月 1 日起都沒休，就接上上月底的天數）
       let consecutive = 0
+      let reachedMonthStart = true
       for (let j = i - 1; j >= 0; j--) {
         const prev = days[j].assignments.find(a => a.guardId === guardId)
         if (prev?.postId !== null && prev?.postId !== undefined) consecutive++
-        else break
+        else { reachedMonthStart = false; break }
       }
-      if (consecutive >= 6) {
-        violations.push({ date, guardId, type: 'consecutive_days', message: `連續上班第 ${consecutive + 1} 天` })
+      const carried = reachedMonthStart ? (carryIn?.consecutive[guardId] ?? 0) : 0
+      if (consecutive + carried >= 6) {
+        violations.push({
+          date, guardId, type: 'consecutive_days',
+          message: `連續上班第 ${consecutive + carried + 1} 天` + (carried > 0 ? `（含上月底 ${carried} 天）` : ''),
+        })
       }
 
-      // 規則 2：不能連續同哨點
+      // 規則 2：不能連續同哨點（本月 1 日跟上月最後一天比）
       if (i > 0) {
         const prevA = days[i - 1].assignments.find(a => a.guardId === guardId)
         if (prevA?.postId === postId) {
           violations.push({ date, guardId, type: 'consecutive_post', message: `連續兩天在 ${postId} 哨點` })
         }
+      } else if (carryIn?.lastPost[guardId] === postId) {
+        violations.push({ date, guardId, type: 'consecutive_post', message: `連續兩天在 ${postId} 哨點（上月最後一天也是 ${postId}）` })
       }
 
       // 規則 3 & 4：假日輪替
@@ -77,20 +102,33 @@ export function validateSchedule(schedule: MonthSchedule, posts: Post[], guardId
           .filter(d => d.date < date && isHolidayDay(d.date, schedule))
           .reverse()
 
+        // 上一次假日 F/G 班：先找本月，本月沒有就用上月最後一次
+        let prevHol: { dow: number; postId: PostId; fromPrevMonth: string | null } | null = null
         for (const prevDay of prevHolidays) {
           const prevA = prevDay.assignments.find(a => a.guardId === guardId)
           if (!prevA?.postId || (prevA.postId !== 'F' && prevA.postId !== 'G')) continue
-
-          const prevDow = new Date(prevDay.date).getDay()
-          const currDow = new Date(date).getDay()
-
-          if (prevDow === currDow) {
-            violations.push({ date, guardId, type: 'holiday_day_alternation', message: `假日星期未交替（連續${currDow === 6 ? '六' : '日'}）` })
-          }
-          if (prevA.postId === postId) {
-            violations.push({ date, guardId, type: 'holiday_post_alternation', message: `假日哨點未交替（連續 ${postId}）` })
-          }
+          prevHol = { dow: new Date(prevDay.date).getDay(), postId: prevA.postId, fromPrevMonth: null }
           break
+        }
+        if (!prevHol && carryIn) {
+          const dow = carryIn.lastHolidayDow[guardId] ?? null
+          const p = carryIn.lastHolidayPost[guardId] ?? null
+          if (dow !== null && p !== null) {
+            prevHol = { dow, postId: p, fromPrevMonth: carryIn.lastHolidayDate?.[guardId] ?? '' }
+          }
+        }
+
+        if (prevHol) {
+          const currDow = new Date(date).getDay()
+          const suffix = prevHol.fromPrevMonth === null
+            ? ''
+            : prevHol.fromPrevMonth ? `，接上月 ${md(prevHol.fromPrevMonth)}` : '，接上月'
+          if (prevHol.dow === currDow) {
+            violations.push({ date, guardId, type: 'holiday_day_alternation', message: `假日星期未交替（連續${currDow === 6 ? '六' : '日'}${suffix}）` })
+          }
+          if (prevHol.postId === postId) {
+            violations.push({ date, guardId, type: 'holiday_post_alternation', message: `假日哨點未交替（連續 ${postId}${suffix}）` })
+          }
         }
       }
     }
@@ -158,7 +196,12 @@ export interface RuleStats {
   postMaxSpread: number
 }
 
-export function calcRuleStats(schedule: MonthSchedule, posts: Post[], guardIds: string[]): RuleStats {
+export function calcRuleStats(
+  schedule: MonthSchedule,
+  posts: Post[],
+  guardIds: string[],
+  carryIn?: MonthContext
+): RuleStats {
   const days = schedule.days
 
   let consecutiveDaysMax = 0
@@ -170,9 +213,10 @@ export function calcRuleStats(schedule: MonthSchedule, posts: Post[], guardIds: 
   let holidayPostAlternationChecks = 0
 
   for (const guardId of guardIds) {
-    let streak = 0
-    let lastHolidayFGDow: number | null = null
-    let lastHolidayFGPost: PostId | null = null
+    // 有 carryIn 時從上月底的狀態接著算（見 validateSchedule 說明）
+    let streak = carryIn?.consecutive[guardId] ?? 0
+    let lastHolidayFGDow: number | null = carryIn?.lastHolidayDow[guardId] ?? null
+    let lastHolidayFGPost: PostId | null = carryIn?.lastHolidayPost[guardId] ?? null
 
     for (let i = 0; i < days.length; i++) {
       const day = days[i]
@@ -183,12 +227,12 @@ export function calcRuleStats(schedule: MonthSchedule, posts: Post[], guardIds: 
         streak++
         if (streak > consecutiveDaysMax) consecutiveDaysMax = streak
 
-        if (i > 0) {
-          const prev = days[i - 1].assignments.find((x) => x.guardId === guardId)
-          if (prev?.postId) {
-            consecutivePostChecks++
-            if (prev.postId === postId) consecutivePostViolations++
-          }
+        const prevPost = i > 0
+          ? days[i - 1].assignments.find((x) => x.guardId === guardId)?.postId ?? null
+          : carryIn?.lastPost[guardId] ?? null
+        if (prevPost) {
+          consecutivePostChecks++
+          if (prevPost === postId) consecutivePostViolations++
         }
 
         if (isHolidayDay(day.date, schedule) && (postId === 'F' || postId === 'G')) {

@@ -7,7 +7,7 @@ import {
   getSchedule, saveSchedule,
   getSwapRequests, appendSwapRequest,
 } from './store'
-import { generateSchedule } from './lib/scheduler'
+import { generateSchedule, buildCarryOver, prevMonthOf, type MonthContext } from './lib/scheduler'
 import { validateSchedule, calcMonthlyHours, calcPostCounts, type Violation } from './lib/validator'
 import { getDevTestState, setDevTestState } from './lib/clock'
 import { ALL_POST_IDS } from './ui/constants'
@@ -52,6 +52,8 @@ export default function App() {
   const [posts, setPostsState] = useState<Post[]>([])
   const [month, setMonth] = useState({ year: now.getFullYear(), month: now.getMonth() + 1 })
   const [schedule, setSchedule] = useState<MonthSchedule | null>(null)
+  // 上個月的班表：產生、驗證、調班都要接著它的月底往下算（跨月連上天數、相鄰同哨、假日交替）
+  const [prevSchedule, setPrevSchedule] = useState<MonthSchedule | null>(null)
   const [swapRequests, setSwapRequestsState] = useState<SwapRequest[]>([])
   const [selectedCell, setSelectedCell] = useState<SelectedCell | null>(null)
   const [injectedViolations, setInjectedViolations] = useState<Violation[]>([])
@@ -82,6 +84,8 @@ export default function App() {
   // Load schedule when month changes
   useEffect(() => {
     setSchedule(getSchedule(month.year, month.month))
+    const pm = prevMonthOf(month.year, month.month)
+    setPrevSchedule(getSchedule(pm.year, pm.month))
     setSwapRequestsState(getSwapRequests(month.year, month.month))
     setSelectedCell(null)
   }, [month.year, month.month])
@@ -137,14 +141,24 @@ export default function App() {
     if (activeG.length === 0) return
     const cal = getCalendar(month.year)
     const holidays = cal?.holidays ?? []
+    // 有上個月的班表就接著它排：例如 11/26–11/30 連上 5 天的人，12/1 最多再上 1 天
+    const pm = prevMonthOf(month.year, month.month)
+    const prev = getSchedule(pm.year, pm.month)
+    const carryOver = prev && prev.days.length > 0 ? buildCarryOver(prev) : undefined
+    setPrevSchedule(prev)
     const result = generateSchedule(month.year, month.month, activeG, posts, holidays, {
       attempts: solverAttempts,
+      carryOver,
     })
     if (result.days.length > 0) {
       saveSchedule(result)
       setSchedule(result)
       setInjectedViolations([])
       setSelectedCell(null)
+    } else {
+      alert(carryOver
+        ? `接上 ${pm.month} 月底的班之後，${month.month} 月找不到不違規的排法。請先調整 ${pm.month} 月月底的班（例如讓月底連上很多天的人休一天），再重新產生。`
+        : `${month.month} 月找不到不違規的排法，請確認人員數量與哨點設定。`)
     }
   }
 
@@ -201,10 +215,15 @@ export default function App() {
     return res
   }, [schedule, activeGuards])
 
+  const carryIn: MonthContext | undefined = useMemo(
+    () => (prevSchedule && prevSchedule.days.length > 0 ? buildCarryOver(prevSchedule) : undefined),
+    [prevSchedule]
+  )
+
   const realViolations: Violation[] = useMemo(() => {
     if (!schedule) return []
-    return validateSchedule(schedule, posts, activeGuards.map(g => g.id))
-  }, [schedule, posts, activeGuards])
+    return validateSchedule(schedule, posts, activeGuards.map(g => g.id), carryIn)
+  }, [schedule, posts, activeGuards, carryIn])
 
   const allViolations = useMemo(
     () => [...realViolations, ...injectedViolations],
@@ -374,6 +393,7 @@ export default function App() {
           guards={activeGuards}
           posts={posts}
           holidays={holidays}
+          carryIn={carryIn}
           selectedCell={selectedCell}
           setSelectedCell={setSelectedCell}
           simulatedToday={effSimulatedToday}
