@@ -1893,6 +1893,29 @@ input, select {
   font-weight: 700;
 }
 
+/* 國定假日載入狀態／班表假日對不上的提醒 */
+.notice-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: var(--r-sm);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.notice-banner.warn {
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in oklab, var(--warn) 45%, transparent);
+  color: var(--warn);
+}
+.notice-banner.info {
+  border: 1px dashed var(--line);
+  color: var(--ink-3);
+}
+.notice-banner .btn { flex-shrink: 0; }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
+
 .swap-backdrop {
   position: fixed;
   inset: 0;
