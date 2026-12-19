@@ -7,6 +7,7 @@
 import { generateSchedule } from '../src/lib/scheduler'
 import { validateSchedule, calcMonthlyHours, calcPostCounts } from '../src/lib/validator'
 import type { Guard, Post, PostId } from '../src/types'
+import { WEEKDAY_HOLIDAYS_2026_BY_MONTH } from '../src/lib/__fixtures__/taiwanCalendar2026'
 
 const GUARDS: Guard[] = [
   { id: 'G1', name: '王大明', active: true },
@@ -27,11 +28,7 @@ const POSTS: Post[] = [
 ]
 const GUARD_IDS = GUARDS.map((g) => g.id)
 
-const HOLIDAYS: Record<number, string[]> = {
-  6: ['2026-06-19'],
-  9: ['2026-09-25'],
-  10: ['2026-10-09', '2026-10-12'],
-}
+const HOLIDAYS = WEEKDAY_HOLIDAYS_2026_BY_MONTH
 
 const TARGETS = [6, 9, 10]
 const SEEDS = [1, 42, 100, 999, 31337, 87654, 2026, 55555, 123456, 7777]
