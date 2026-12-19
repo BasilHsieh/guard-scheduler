@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest'
 import { generateSchedule, buildCarryOver, type MonthContext } from './scheduler'
 import { validateSchedule, calcMonthlyHours, calcPostCounts } from './validator'
 import type { Guard, Post, PostId, MonthSchedule } from '../types'
+import { TAIWAN_CALENDAR_2026 } from './__fixtures__/taiwanCalendar2026'
 
 /**
  * 12 個月 benchmark：驗證新演算法的硬違規（規則 1-4）應為 0，
@@ -30,21 +31,33 @@ const POSTS: Post[] = [
 ]
 const GUARD_IDS = GUARDS.map((g) => g.id)
 
-// 2026 台灣國定假日（不含週末；用於測試假日分布）
+// 2026 台灣國定假日（只含平日放的，週末本來就是假日）。
+// 對照 api.pin-yi.me 的真實回應（src/lib/__fixtures__/taiwanCalendar2026.ts），
+// 跟 calendar.test.ts 用 loadCalendar 解析出來的結果一致。
 const HOLIDAYS_2026: Record<number, string[]> = {
-  1: ['2026-01-01', '2026-01-02'],                              // 元旦
-  2: ['2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20'], // 春節調整
+  1: ['2026-01-01'],                                                          // 開國紀念日
+  2: ['2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20', '2026-02-27'], // 春節＋和平紀念日補假
   3: [],
-  4: ['2026-04-03', '2026-04-06'],                              // 清明連假
-  5: ['2026-05-01'],                                            // 勞動節
-  6: ['2026-06-19'],                                            // 端午節
+  4: ['2026-04-03', '2026-04-06'],                                            // 兒童節、清明節補假
+  5: ['2026-05-01'],                                                          // 勞動節
+  6: ['2026-06-19'],                                                          // 端午節
   7: [],
   8: [],
-  9: ['2026-09-25'],                                            // 中秋節
-  10: ['2026-10-09', '2026-10-12'],                             // 國慶連假
+  9: ['2026-09-25', '2026-09-28'],                                            // 中秋節、教師節
+  10: ['2026-10-09', '2026-10-26'],                                           // 國慶補假、光復節補假
   11: [],
-  12: [],
+  12: ['2026-12-25'],                                                         // 行憲紀念日
 }
+
+describe('基準測試用的假日清單', () => {
+  it('跟 API 真實回應一致（平日放的國定假日）', () => {
+    const fromApi = TAIWAN_CALENDAR_2026
+      .map((r) => ({ ...r, iso: `${r.date.slice(0, 4)}-${r.date.slice(4, 6)}-${r.date.slice(6, 8)}` }))
+      .filter((r) => r.isHoliday && ![0, 6].includes(new Date(r.iso).getDay()))
+      .map((r) => r.iso)
+    expect(Object.values(HOLIDAYS_2026).flat()).toEqual(fromApi)
+  })
+})
 
 interface MonthStat {
   month: string
