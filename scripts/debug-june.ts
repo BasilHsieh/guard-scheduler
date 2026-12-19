@@ -4,6 +4,7 @@
 import { generateSchedule } from '../src/lib/scheduler'
 import { validateSchedule, calcMonthlyHours, calcPostCounts } from '../src/lib/validator'
 import type { Guard, Post, PostId } from '../src/types'
+import { WEEKDAY_HOLIDAYS_2026_BY_MONTH } from '../src/lib/__fixtures__/taiwanCalendar2026'
 
 const GUARDS: Guard[] = [
   { id: 'G1', name: '王大明', active: true },
@@ -24,8 +25,8 @@ const POSTS: Post[] = [
 ]
 
 const MONTHS: Array<{ year: number; month: number; holidays: string[]; note: string }> = [
-  { year: 2026, month: 6,  holidays: ['2026-06-19'],                                           note: '端午節（週五）' },
-  { year: 2026, month: 2,  holidays: ['2026-02-16','2026-02-17','2026-02-18','2026-02-19','2026-02-20'], note: '春節調整（週一 ~ 週五）' },
+  { year: 2026, month: 6,  holidays: WEEKDAY_HOLIDAYS_2026_BY_MONTH[6], note: '端午節（週五）' },
+  { year: 2026, month: 2,  holidays: WEEKDAY_HOLIDAYS_2026_BY_MONTH[2], note: '春節（2/16–2/20）＋和平紀念日補假（2/27）' },
 ]
 
 function isWeekend(date: string): boolean {

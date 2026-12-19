@@ -367,3 +367,18 @@ export const TAIWAN_CALENDAR_2026 = [
   { date: "20261230", isHoliday: false, caption: "" },
   { date: "20261231", isHoliday: false, caption: "" },
 ]
+
+/**
+ * 2026 平日放的國定假日，依月份分（週六日本來就算假日，不列）。
+ * 從上面的 API 回應算出來，跟 loadCalendar 的判斷相同；量測腳本共用這份，不要再手寫清單。
+ */
+export const WEEKDAY_HOLIDAYS_2026_BY_MONTH: Record<number, string[]> = (() => {
+  const out: Record<number, string[]> = {}
+  for (let m = 1; m <= 12; m++) out[m] = []
+  for (const r of TAIWAN_CALENDAR_2026) {
+    const iso = `${r.date.slice(0, 4)}-${r.date.slice(4, 6)}-${r.date.slice(6, 8)}`
+    const dow = new Date(iso).getDay()
+    if (r.isHoliday && dow !== 0 && dow !== 6) out[Number(r.date.slice(4, 6))].push(iso)
+  }
+  return out
+})()

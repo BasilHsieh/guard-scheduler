@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { loadCalendar, getUsableCachedCalendar, findHolidayMismatches } from './calendar'
 import { generateSchedule } from './scheduler'
 import { validateSchedule } from './validator'
-import { TAIWAN_CALENDAR_2026 } from './__fixtures__/taiwanCalendar2026'
+import { TAIWAN_CALENDAR_2026, WEEKDAY_HOLIDAYS_2026_BY_MONTH } from './__fixtures__/taiwanCalendar2026'
 import type { Guard, Post } from '../types'
 
 // ─── 測試環境：記憶體版 localStorage、假的 fetch ───────────────────────────
@@ -46,6 +46,11 @@ const WEEKDAY_HOLIDAYS_2026 = [
   '2026-10-09', '2026-10-26',
   '2026-12-25',
 ]
+
+it('量測腳本共用的假日清單（依月份分）跟 loadCalendar 解析結果一致', () => {
+  expect(Object.values(WEEKDAY_HOLIDAYS_2026_BY_MONTH).flat()).toEqual(WEEKDAY_HOLIDAYS_2026)
+  expect(WEEKDAY_HOLIDAYS_2026_BY_MONTH[10]).toEqual(['2026-10-09', '2026-10-26'])
+})
 
 // ─── loadCalendar ───────────────────────────────────────────────────────────
 

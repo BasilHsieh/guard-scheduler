@@ -14,6 +14,7 @@ import { generateSchedule } from '../src/lib/scheduler'
 import { resolveSwap } from '../src/lib/swap'
 import { validateSchedule, type ViolationType } from '../src/lib/validator'
 import type { Guard, Post, MonthSchedule, PostId } from '../src/types'
+import { WEEKDAY_HOLIDAYS_2026_BY_MONTH } from '../src/lib/__fixtures__/taiwanCalendar2026'
 
 const GUARDS: Guard[] = [
   { id: 'g1', name: '王大明', active: true },
@@ -33,15 +34,7 @@ const POSTS: Post[] = [
   { id: 'G', type: 'holiday', hours: 12 },
 ]
 const GUARD_IDS = GUARDS.map((g) => g.id)
-const HOLIDAYS_2026: Record<number, string[]> = {
-  1: ['2026-01-01', '2026-01-02'],
-  2: ['2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20'],
-  4: ['2026-04-03', '2026-04-06'],
-  5: ['2026-05-01'],
-  6: ['2026-06-19'],
-  9: ['2026-09-25'],
-  10: ['2026-10-09', '2026-10-12'],
-}
+const HOLIDAYS_2026 = WEEKDAY_HOLIDAYS_2026_BY_MONTH
 const hoursOf = (p: PostId) => POSTS.find((x) => x.id === p)!.hours
 
 interface Combo {
