@@ -10,6 +10,10 @@
  *
  * 這裡的規則計算必須跟 validator.ts 一致：分數為 0 ⇔ validateSchedule 回傳空陣列。
  * 跨月也一樣：buildGridContext 收到的 carryIn 要跟傳給 validateSchedule 的是同一份。
+ *
+ * 下個月：buildGridContext 另外傳了下個月已存的班表時，分數還會加上
+ * 「下個月月初因為接這個月月底而違規」的筆數（規則 1–4，每筆 × 1000，見 nextHeadHard）。
+ * 這樣改這個月時，搜尋會把「害下個月月初違規」當成跟本月違規一樣的事避開。
  */
 
 import type { MonthSchedule, Post, PostId } from '../types'
@@ -46,6 +50,11 @@ export interface GridContext {
   carryHolDate: (string | null)[]
   /** 上月最後一天的日期（只用來寫說明） */
   prevMonthLastDate: string
+  /**
+   * 下個月已存的班表（只取月初會接到本月的部分，順序同 guardIds；沒傳就是 null）。
+   * nextCells[day * G + guard]，下個月沒有的人整排都是 OFF。
+   */
+  next: { D: number; cells: Int8Array; isHoliday: boolean[]; dow: number[] } | null
 }
 
 export function postIndex(p: PostId | null | undefined): number {
@@ -62,7 +71,12 @@ function dayBefore(date: string): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
-export function buildGridContext(schedule: MonthSchedule, posts: Post[], carryIn?: MonthContext): GridContext {
+export function buildGridContext(
+  schedule: MonthSchedule,
+  posts: Post[],
+  carryIn?: MonthContext,
+  nextMonth?: MonthSchedule | null
+): GridContext {
   const guardIds: string[] = []
   const seen = new Set<string>()
   for (const d of schedule.days) {
@@ -98,7 +112,77 @@ export function buildGridContext(schedule: MonthSchedule, posts: Post[], carryIn
     carryHolPost: guardIds.map((id) => postIndex(carryIn?.lastHolidayPost[id])),
     carryHolDate: guardIds.map((id) => carryIn?.lastHolidayDate?.[id] ?? null),
     prevMonthLastDate: dates.length ? dayBefore(dates[0]) : '',
+    next: nextMonth && nextMonth.days.length > 0 ? buildNextHead(nextMonth, guardIds) : null,
   }
+}
+
+function buildNextHead(next: MonthSchedule, guardIds: string[]): NonNullable<GridContext['next']> {
+  const G = guardIds.length
+  const col = new Map(guardIds.map((id, j) => [id, j]))
+  const cells = new Int8Array(next.days.length * G).fill(OFF)
+  next.days.forEach((d, i) => {
+    for (const a of d.assignments) {
+      const j = col.get(a.guardId)
+      if (j !== undefined) cells[i * G + j] = postIndex(a.postId)
+    }
+  })
+  return {
+    D: next.days.length,
+    cells,
+    isHoliday: next.days.map((d) => d.isHoliday),
+    dow: next.days.map((d) => new Date(d.date).getDay()),
+  }
+}
+
+/**
+ * 下個月月初「因為接本月月底才違規」的筆數（跟 validator 接上 carryIn 才多出來的那幾筆一致）：
+ *   規則 1  下個月從 1 日起沒休的那一段，加上本月底連上天數超過 6 天的日子
+ *           （只算前 6 天；第 7 天起就算本月底休息也違規，那是下個月自己的事）
+ *   規則 2  下個月 1 日跟本月最後一天同哨
+ *   規則 3–4 下個月第一次假日 F/G 班跟本月最後一次假日 F/G 班同星期／同哨
+ * 算的是本月第 j 人。
+ */
+function nextHeadOf(ctx: GridContext, j: number, cells: Int8Array): number {
+  const next = ctx.next!
+  const { D, G, isHoliday, dow } = ctx
+  // 本月月底的狀態（跟 buildCarryOver 一樣只看本月）
+  let streak = 0
+  for (let i = D - 1; i >= 0 && cells[i * G + j] !== OFF; i--) streak++
+  const prev = D > 0 ? cells[(D - 1) * G + j] : OFF
+  let lastHolDow = -1
+  let lastHolPost = OFF
+  for (let i = D - 1; i >= 0; i--) {
+    const p = cells[i * G + j]
+    if (isHoliday[i] && (p === F_IDX || p === G_IDX)) {
+      lastHolDow = dow[i]
+      lastHolPost = p
+      break
+    }
+  }
+
+  let hard = 0
+  for (let i = 0; i < next.D && i < 6; i++) {
+    const p = next.cells[i * G + j]
+    if (p === OFF) break
+    if (streak + i + 1 > 6) hard++ // 規則 1
+  }
+  const first = next.cells[j]
+  if (first !== OFF && first === prev) hard++ // 規則 2
+  if (lastHolPost !== OFF) {
+    for (let i = 0; i < next.D; i++) {
+      const p = next.cells[i * G + j]
+      if (!next.isHoliday[i] || (p !== F_IDX && p !== G_IDX)) continue
+      if (lastHolDow === next.dow[i]) hard++ // 規則 3
+      if (lastHolPost === p) hard++ // 規則 4
+      break
+    }
+  }
+  return hard
+}
+
+/** 只算下個月月初因本月而違規的筆數（沒傳下個月就是 0） */
+export function nextHeadHard(ctx: GridContext, cells: Int8Array): number {
+  return scoreParts(ctx, cells).nextHard
 }
 
 /**
@@ -108,8 +192,14 @@ export function buildGridContext(schedule: MonthSchedule, posts: Post[], carryIn
  *   規則 5 工時差超過 12h 的時數 × 1
  */
 export function scoreCells(ctx: GridContext, cells: Int8Array): number {
+  const { score } = scoreParts(ctx, cells)
+  return score
+}
+
+function scoreParts(ctx: GridContext, cells: Int8Array): { score: number; nextHard: number } {
   const { D, G, isHoliday, dow, hoursByPost } = ctx
   let hard = 0
+  let nextHard = 0
   const hours = new Array<number>(G).fill(0)
   const counts = new Int16Array(7 * G)
 
@@ -141,6 +231,7 @@ export function scoreCells(ctx: GridContext, cells: Int8Array): number {
         lastHolPost = p
       }
     }
+    if (ctx.next) nextHard += nextHeadOf(ctx, j, cells)
   }
 
   let maxH = -Infinity
@@ -163,7 +254,7 @@ export function scoreCells(ctx: GridContext, cells: Int8Array): number {
     postExcess += Math.max(0, mx - mn - 1)
   }
 
-  return hard * 1000 + postExcess * 10 + hoursExcess
+  return { score: (hard + nextHard) * 1000 + postExcess * 10 + hoursExcess, nextHard }
 }
 
 // ─── 注定違規：只由「不能改的格子」造成的規則 1–4 違規 ──────────────────
@@ -271,6 +362,11 @@ export interface RepairOptions {
   maxDepth?: number
   /** 每一層保留幾個版本往下試 */
   beamWidth?: number
+  /**
+   * 有下個月時用：本月自己的分數（不含下個月月初那幾筆）也不能超過這個值。
+   * 免得搜尋拿「本月多 1 個違規」去換「下個月少 1 個」，總分一樣卻讓本月變差。
+   */
+  monthTarget?: number
 }
 
 export interface RepairResult {
@@ -309,8 +405,12 @@ export function repairCells(
   const beamWidth = opts.beamWidth ?? 60
   const { D, G, base } = ctx
 
+  const monthTarget = opts.monthTarget
+  const monthOk = (cells: Int8Array, score: number) =>
+    monthTarget === undefined || score - nextHeadHard(ctx, cells) * 1000 <= monthTarget
+
   const startScore = scoreCells(ctx, start)
-  if (startScore <= targetScore) {
+  if (startScore <= targetScore && monthOk(start, startScore)) {
     return { cells: start, score: startScore, diff: diffAgainst(base, start) }
   }
 
@@ -363,10 +463,13 @@ export function repairCells(
     const hit = cands.filter((c) => c.score <= targetScore)
     if (hit.length > 0) {
       // 已排序：分數相同時 diff 小的在前；但要在「達標」裡挑 diff 最小
-      let best = hit[0]
-      for (const c of hit) if (c.diff < best.diff) best = c
-      const cells = materialize(best)
-      return { cells, score: best.score, diff: best.diff }
+      let best: { c: Candidate; cells: Int8Array } | null = null
+      for (const c of hit) {
+        if (best && c.diff >= best.c.diff) continue
+        const cells = materialize(c)
+        if (monthOk(cells, c.score)) best = { c, cells }
+      }
+      if (best) return { cells: best.cells, score: best.c.score, diff: best.c.diff }
     }
 
     const next: { cells: Int8Array; diff: number }[] = []

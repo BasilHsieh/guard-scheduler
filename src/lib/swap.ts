@@ -12,6 +12,9 @@
  *      怎麼修都救不回來 → 直接回報是哪條規則、哪一天。
  *   5. 修補：只在影響範圍內做「同一天兩人對調」，找出違規不比原表多、改動最少的版本。
  *      細節見 swapRepair.ts。
+ *   6. 下個月已有班表時，第 5 步先連「下個月月初會不會因此違規」一起算（不比原表多）；
+ *      這樣找不到，才退回只看本月的找法，結果裡的 nextMonthAdded 會說下個月多幾筆，
+ *      讓畫面先警告再讓主管決定要不要套用。
  */
 
 import type { MonthSchedule, Guard, Post, PostId, SwapRequest } from '../types'
@@ -21,6 +24,7 @@ import {
   findFixedConflicts,
   postIdOf,
   postIndex,
+  nextHeadHard,
   repairCells,
   scoreCells,
   type FixedConflict,
@@ -40,6 +44,11 @@ export interface SwapInput {
    * 「跟上月底接起來才違規」的改法，跟畫面上的驗證一致；沒有上月班表就省略。
    */
   carryIn?: MonthContext
+  /**
+   * 下個月已存的班表。有傳時，調班優先找「不讓下個月月初多出違規」的改法；
+   * 找不到才照舊只顧本月，並在結果標出下個月會多幾筆。
+   */
+  nextMonth?: MonthSchedule | null
 }
 
 export type SwapFailReason =
@@ -55,6 +64,8 @@ export interface SwapResult {
   schedule?: MonthSchedule
   /** 跟原班表不同的格數（含借班、還班那 4 格） */
   changedCells?: number
+  /** 套用後下個月月初多出幾筆違規（沒傳下個月、或沒多出來就是 0） */
+  nextMonthAdded?: number
   reason?: SwapFailReason
   message?: string
   conflicts?: SwapConflict[]
@@ -94,7 +105,8 @@ interface Prepared {
 
 function prepare(
   input: SwapInput,
-  posts: Post[]
+  posts: Post[],
+  withNext = false
 ): Prepared | { ok: false; reason: SwapFailReason; message: string } {
   const { baseline, borrowDate, paybackDate, borrowerId, substituteId } = input
   const days = baseline.days
@@ -104,7 +116,7 @@ function prepare(
     return { ok: false, reason: 'invalid_lock', message: '借班日與還班日必須是本月中不同的兩天' }
   }
 
-  const ctx = buildGridContext(baseline, posts, input.carryIn)
+  const ctx = buildGridContext(baseline, posts, input.carryIn, withNext ? input.nextMonth : null)
   const { G, guardIds } = ctx
   const rj = guardIds.indexOf(borrowerId)
   const sj = guardIds.indexOf(substituteId)
@@ -198,11 +210,28 @@ export function resolveSwap(
 
   // 目標：違規不比原表多（原表零違規時，就是調完也要零違規）
   // 沒指定搜尋範圍時分兩段：先快速找（多數組合幾十毫秒內完成），找不到再加寬搜尋一次
-  const target = scoreCells(p.ctx, p.ctx.base)
-  const result = options
-    ? repairCells(p.ctx, p.start, p.editable, target, options)
-    : repairCells(p.ctx, p.start, p.editable, target, QUICK_SEARCH) ??
-      repairCells(p.ctx, p.start, p.editable, target, WIDE_SEARCH)
+  const search = (q: Prepared, extra: RepairOptions = {}) => {
+    const target = scoreCells(q.ctx, q.ctx.base)
+    return options
+      ? repairCells(q.ctx, q.start, q.editable, target, { ...options, ...extra })
+      : repairCells(q.ctx, q.start, q.editable, target, { ...QUICK_SEARCH, ...extra }) ??
+        repairCells(q.ctx, q.start, q.editable, target, { ...WIDE_SEARCH, ...extra })
+  }
+
+  // 下個月已有班表：先找連下個月月初也不多出違規的改法（本月自己的違規也不能變多）
+  let result: ReturnType<typeof repairCells> = null
+  let nextMonthAdded = 0
+  const pn = input.nextMonth?.days.length ? prepare(input, posts, true) : null
+  if (pn?.ok) {
+    result = search(pn, { monthTarget: scoreCells(p.ctx, p.ctx.base) })
+    if (!result) {
+      // 找不到就照舊只顧本月；下個月會多幾筆交給畫面警告
+      result = search(p)
+      if (result) nextMonthAdded = Math.max(0, nextHeadHard(pn.ctx, result.cells) - nextHeadHard(pn.ctx, pn.ctx.base))
+    }
+  } else {
+    result = search(p)
+  }
   if (!result) {
     return {
       ok: false,
@@ -223,7 +252,7 @@ export function resolveSwap(
       }
     }),
   }
-  return { ok: true, schedule, changedCells: result.diff }
+  return { ok: true, schedule, changedCells: result.diff, nextMonthAdded }
 }
 
 /**
@@ -251,6 +280,8 @@ export interface SwapSuggestion {
   paybackDate: string
   paybackPostId: PostId
   changedCells: number
+  /** 套用後下個月月初多出幾筆違規；排序時排在不會多出的後面 */
+  nextMonthAdded: number
 }
 
 /**
@@ -267,7 +298,7 @@ export function findSwapSuggestions(
   isAllowedPayback: (date: string) => boolean = () => true
 ): SwapSuggestion[] {
   const found: SwapSuggestion[] = []
-  const { baseline, borrowDate, borrowerId, borrowPostId, carryIn } = partial
+  const { baseline, borrowDate, borrowerId, borrowPostId, carryIn, nextMonth } = partial
   const borrowHours = posts.find((p) => p.id === borrowPostId)?.hours
   if (!borrowHours) return []
 
@@ -291,17 +322,23 @@ export function findSwapSuggestions(
 
       const input: SwapInput = {
         baseline, borrowDate, borrowerId, borrowPostId,
-        substituteId: sub.id, paybackDate: d.date, paybackPostId, carryIn,
+        substituteId: sub.id, paybackDate: d.date, paybackPostId, carryIn, nextMonth,
       }
       // 建議要試很多組，只用快速搜尋
       const result = resolveSwap(input, guards, posts, holidays, QUICK_SEARCH)
       if (result.ok) {
-        found.push({ substituteId: sub.id, paybackDate: d.date, paybackPostId, changedCells: result.changedCells! })
+        found.push({
+          substituteId: sub.id, paybackDate: d.date, paybackPostId,
+          changedCells: result.changedCells!, nextMonthAdded: result.nextMonthAdded ?? 0,
+        })
       }
     }
   }
 
   return found
-    .sort((a, b) => a.changedCells - b.changedCells || a.paybackDate.localeCompare(b.paybackDate))
+    .sort((a, b) =>
+      a.nextMonthAdded - b.nextMonthAdded ||
+      a.changedCells - b.changedCells ||
+      a.paybackDate.localeCompare(b.paybackDate))
     .slice(0, maxSuggestions)
 }

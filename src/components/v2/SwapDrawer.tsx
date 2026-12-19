@@ -7,6 +7,7 @@ import {
   type SwapInput, type SwapResult,
 } from '../../lib/swap'
 import type { MonthContext } from '../../lib/scheduler'
+import { addedNextMonthViolations, describeNextMonthViolation, nextMonthOf } from '../../lib/nextMonth'
 
 interface SelectedCell {
   guardId: string
@@ -21,6 +22,8 @@ interface Props {
   holidays: string[]
   /** 上個月月底的狀態；有上月班表時傳入，調班才會擋下跟上月底接起來的違規 */
   carryIn?: MonthContext
+  /** 下個月已存的班表；有傳時調班優先不讓下個月月初違規，避不開就先警告 */
+  nextSchedule?: MonthSchedule | null
   selectedCell: SelectedCell | null
   setSelectedCell: (c: SelectedCell | null) => void
   simulatedToday?: { year: number; month: number; dom: number } | null
@@ -81,7 +84,7 @@ function calcHours(schedule: MonthSchedule, posts: Post[], guards: Guard[]): Rec
 
 export default function SwapDrawer(p: Props) {
   const {
-    schedule, guards, posts, holidays, carryIn,
+    schedule, guards, posts, holidays, carryIn, nextSchedule,
     selectedCell, setSelectedCell, simulatedToday,
     onApply, onPreviewChange,
   } = p
@@ -173,6 +176,7 @@ export default function SwapDrawer(p: Props) {
         paybackDate: d.date,
         paybackPostId: substitutePost,
         carryIn,
+        nextMonth: nextSchedule,
       } : null
       // 注定違規的組合不用試；其餘先用快速搜尋估改動格數（選定後套用時會再完整找一次）
       const conflicts = input ? findSwapConflicts(input, posts) : []
@@ -187,10 +191,11 @@ export default function SwapDrawer(p: Props) {
         conflicts,
         hasNewViolation: conflicts.length > 0,
         changedCells: quick?.ok ? quick.changedCells ?? null : null,
+        nextMonthAdded: quick?.ok ? quick.nextMonthAdded ?? 0 : 0,
         substitutePost,
       }
     })
-  }, [selectedCell, substituteId, paybackCandidates, schedule, posts, guards, holidays, carryIn])
+  }, [selectedCell, substituteId, paybackCandidates, schedule, posts, guards, holidays, carryIn, nextSchedule])
 
   const impact = useMemo(() => {
     if (!selectedCell || !substituteId) return null
@@ -230,10 +235,20 @@ export default function SwapDrawer(p: Props) {
         paybackDate,
         paybackPostId,
         carryIn,
+        nextMonth: nextSchedule,
       },
       guards, posts, holidays,
     )
-  }, [selectedCell, substituteId, paybackDate, paybackPostId, schedule, guards, posts, holidays, carryIn])
+  }, [selectedCell, substituteId, paybackDate, paybackPostId, schedule, guards, posts, holidays, carryIn, nextSchedule])
+
+  // 套用後下個月月初會多出的違規（調班找不到避開的改法時才會有）
+  const nextMonthNum = nextMonthOf(schedule.year, schedule.month).month
+  const nextAdded = useMemo(
+    () => preview?.ok && preview.schedule
+      ? addedNextMonthViolations(schedule, preview.schedule, nextSchedule ?? null, posts, guards.map(g => g.id))
+      : [],
+    [preview, schedule, nextSchedule, posts, guards]
+  )
 
   // 這組不行時，改找同一天借班的其他代班人／還班日
   const suggestions = useMemo(() => {
@@ -246,11 +261,12 @@ export default function SwapDrawer(p: Props) {
         borrowerId: selectedCell.guardId,
         borrowPostId: selectedCell.postId,
         carryIn,
+        nextMonth: nextSchedule,
       },
       guards, posts, holidays, 3,
       date => !isPastDate(date),
     )
-  }, [preview, selectedCell, schedule, guards, posts, holidays, carryIn, isPastDate])
+  }, [preview, selectedCell, schedule, guards, posts, holidays, carryIn, nextSchedule, isPastDate])
 
   const canApply = !!(selectedCell && substituteId && paybackDate && paybackPostId && preview?.ok && !applying)
 
@@ -356,13 +372,16 @@ export default function SwapDrawer(p: Props) {
                   ) : (
                     <div className="payback-list" style={{ maxHeight: 220 }}>
                       {(() => {
-                        const counts = scoredCandidates
+                        // 「最佳」只從不會害下個月月初違規的裡面挑；全部都會才從全部挑
+                        const clean = scoredCandidates.filter(s => s.changedCells !== null && s.nextMonthAdded === 0)
+                        const pool = clean.length ? clean : scoredCandidates
+                        const counts = pool
                           .map(s => s.changedCells)
                           .filter((n): n is number => n !== null)
                         const minChanged = counts.length ? Math.min(...counts) : null
                         return scoredCandidates.map(s => {
                           const p = s.substitutePost
-                          const isBest = minChanged !== null && s.changedCells === minChanged
+                          const isBest = minChanged !== null && s.changedCells === minChanged && pool.includes(s)
                           return (
                             <div
                               key={s.day.date}
@@ -379,6 +398,11 @@ export default function SwapDrawer(p: Props) {
                                 ) : s.changedCells !== null ? (
                                   <>
                                     改 <span className="mono" style={{ fontWeight: 600, color: 'var(--ink-2)' }}>{s.changedCells}</span> 格
+                                    {s.nextMonthAdded > 0 && (
+                                      <span style={{ color: 'var(--warn)', fontWeight: 600 }}>
+                                        · {nextMonthNum} 月多 {s.nextMonthAdded} 個違規
+                                      </span>
+                                    )}
                                   </>
                                 ) : (
                                   <span style={{ color: 'var(--warn)' }}>較難調整</span>
@@ -415,6 +439,8 @@ export default function SwapDrawer(p: Props) {
                       <span className="verdict bad">這組本身會違規</span>
                     ) : preview && !preview.ok ? (
                       <span className="verdict bad">找不到調法</span>
+                    ) : preview?.ok && nextAdded.length > 0 ? (
+                      <span className="verdict warn">改動 {preview.changedCells} 格・{nextMonthNum} 月多 {nextAdded.length} 個違規</span>
                     ) : preview?.ok ? (
                       <span className="verdict ok">改動 {preview.changedCells} 格・零新增違規</span>
                     ) : spreadVerdict === 'ok' ? (
@@ -489,6 +515,23 @@ export default function SwapDrawer(p: Props) {
                     )}
                   </div>
 
+                  {nextAdded.length > 0 && (
+                    <div className="impact-warn">
+                      <div className="title">
+                        ⚠ 套用後，{nextMonthNum} 月班表會多 {nextAdded.length} 個違規（{schedule.month} 月本身沒有新增違規）
+                      </div>
+                      <ul>
+                        {nextAdded.map((v, i) => (
+                          <li key={i}>{describeNextMonthViolation(v, guards)}</li>
+                        ))}
+                      </ul>
+                      <div style={{ fontSize: 12 }}>
+                        找不到同時顧到 {nextMonthNum} 月的調法。可以換代班人或還班日；
+                        仍要套用的話，之後到 {nextMonthNum} 月重新產生或調班修掉。
+                      </div>
+                    </div>
+                  )}
+
                   {hasNewViolation && (
                     <div className="impact-warn">
                       <div className="title">⚠ 這組調班本身就會違規，怎麼調都救不回來</div>
@@ -528,6 +571,7 @@ export default function SwapDrawer(p: Props) {
                               {' · 還班 '}<span className="mono">{s.paybackDate.slice(5)}</span>
                               {' · '}<span className="mono">{s.paybackPostId}</span> 哨
                               {' · 改 '}<span className="mono">{s.changedCells}</span> 格
+                              {s.nextMonthAdded > 0 && ` · ${nextMonthNum} 月多 ${s.nextMonthAdded} 個違規`}
                             </li>
                           ))}
                         </ul>
