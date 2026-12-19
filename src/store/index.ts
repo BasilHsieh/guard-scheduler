@@ -1,4 +1,4 @@
-import type { Guard, Post, PostId, CalendarData, MonthSchedule, ScheduleIndex, SwapRequest } from '../types'
+import type { Guard, Post, CalendarData, MonthSchedule, ScheduleIndex, SwapRequest } from '../types'
 
 const KEYS = {
   guards: 'guards',
@@ -100,28 +100,8 @@ function updateScheduleIndex(schedule: MonthSchedule): void {
   set(KEYS.schedulesIndex, index)
 }
 
-export function getScheduleIndex(): ScheduleIndex[] {
+function getScheduleIndex(): ScheduleIndex[] {
   return get<ScheduleIndex[]>(KEYS.schedulesIndex) ?? []
-}
-
-export function exportBackup(): string {
-  const data: Record<string, unknown> = {}
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i)!
-    data[key] = get(key)
-  }
-  return JSON.stringify(data, null, 2)
-}
-
-export function importBackup(json: string): void {
-  const data = JSON.parse(json) as Record<string, unknown>
-  for (const [key, value] of Object.entries(data)) {
-    set(key, value)
-  }
-}
-
-export function getPostById(id: PostId): Post | undefined {
-  return getPosts().find((p) => p.id === id)
 }
 
 // Swap Requests（調班單）

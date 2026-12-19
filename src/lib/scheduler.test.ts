@@ -147,29 +147,29 @@ describe('applyTyphoonDay', () => {
   }
 
   it('颱風假後 isTyphoon = true', () => {
-    const result = applyTyphoonDay(baseDay, POSTS)
+    const result = applyTyphoonDay(baseDay)
     expect(result.isTyphoon).toBe(true)
   })
 
   it('D 班衛兵移至 F', () => {
-    const result = applyTyphoonDay(baseDay, POSTS)
+    const result = applyTyphoonDay(baseDay)
     expect(result.assignments.find(a => a.guardId === 'G4')?.postId).toBe('F')
   })
 
   it('E 班衛兵移至 G', () => {
-    const result = applyTyphoonDay(baseDay, POSTS)
+    const result = applyTyphoonDay(baseDay)
     expect(result.assignments.find(a => a.guardId === 'G5')?.postId).toBe('G')
   })
 
   it('A/B/C 班衛兵變為休假', () => {
-    const result = applyTyphoonDay(baseDay, POSTS)
+    const result = applyTyphoonDay(baseDay)
     expect(result.assignments.find(a => a.guardId === 'G1')?.postId).toBeNull()
     expect(result.assignments.find(a => a.guardId === 'G2')?.postId).toBeNull()
     expect(result.assignments.find(a => a.guardId === 'G3')?.postId).toBeNull()
   })
 
   it('原始排班儲存在 originalAssignments', () => {
-    const result = applyTyphoonDay(baseDay, POSTS)
+    const result = applyTyphoonDay(baseDay)
     expect(result.originalAssignments).toEqual(baseDay.assignments)
   })
 })

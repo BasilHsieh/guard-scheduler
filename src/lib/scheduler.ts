@@ -774,7 +774,7 @@ export function buildCarryOver(prev: MonthSchedule): MonthContext {
 
 // ─── 颱風假 ───────────────────────────────────────────────────────────────────
 
-export function applyTyphoonDay(day: DaySchedule, _posts: Post[]): DaySchedule {
+export function applyTyphoonDay(day: DaySchedule): DaySchedule {
   const deGuards = day.assignments
     .filter((a) => a.postId === 'D' || a.postId === 'E')
     .map((a) => a.guardId)
