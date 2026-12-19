@@ -48,8 +48,8 @@ export default function App() {
   const [page, setPage] = useState<Page>('schedule')
   const now = new Date()
 
-  const [guards, setGuardsState] = useState<Guard[]>([])
-  const [posts, setPostsState] = useState<Post[]>([])
+  const [guards, setGuardsState] = useState<Guard[]>(getGuards)
+  const [posts, setPostsState] = useState<Post[]>(getPosts)
   const [month, setMonth] = useState({ year: now.getFullYear(), month: now.getMonth() + 1 })
   const [schedule, setSchedule] = useState<MonthSchedule | null>(null)
   // 上個月的班表：產生、驗證、調班都要接著它的月底往下算（跨月連上天數、相鄰同哨、假日交替）
@@ -66,18 +66,12 @@ export default function App() {
   const [density, setDensity] = useState<Density>('cozy')
   const [tweaksOpen, setTweaksOpen] = useState(false)
 
-  const initialDev = useMemo(loadDevState, [])
+  const [initialDev] = useState(loadDevState)
   const [devMode, setDevMode] = useState(initialDev.devMode)
   const [simulatedToday, setSimulatedToday] = useState<SimulatedToday | null>(initialDev.simulated)
   const [solverAttempts, setSolverAttempts] = useState(500)
 
   const effSimulatedToday = devMode ? simulatedToday : null
-
-  // Load guards/posts once
-  useEffect(() => {
-    setGuardsState(getGuards())
-    setPostsState(getPosts())
-  }, [])
 
   // Apply theme
   useEffect(() => {
@@ -93,16 +87,19 @@ export default function App() {
     return () => { cancelled = true }
   }, [month.year, calendarReloadKey])
 
-  // Load schedule when month changes
-  useEffect(() => {
+  // 換月份（含第一次開啟）時，在畫面更新前就載入那個月的資料
+  const monthKey = `${month.year}-${month.month}`
+  const [loadedMonthKey, setLoadedMonthKey] = useState<string | null>(null)
+  if (loadedMonthKey !== monthKey) {
+    setLoadedMonthKey(monthKey)
     setSchedule(getSchedule(month.year, month.month))
     const pm = prevMonthOf(month.year, month.month)
     setPrevSchedule(getSchedule(pm.year, pm.month))
     setSwapRequestsState(getSwapRequests(month.year, month.month))
     setSelectedCell(null)
-  }, [month.year, month.month])
+  }
 
-  // Sync dev state to localStorage so clock's getToday() reflects it
+  // 開發模式的「模擬今天」存進 localStorage，重新整理後還在
   useEffect(() => {
     if (devMode && simulatedToday) {
       const t = `${simulatedToday.year}-${String(simulatedToday.month).padStart(2, '0')}-${String(simulatedToday.dom).padStart(2, '0')}`

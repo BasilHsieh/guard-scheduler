@@ -39,7 +39,7 @@ export default function ViolationAudit({ violations, audits }: Props) {
             violations.map(v => (
               <div key={v.id} className="v-card">
                 <div className="head">
-                  <span className="rule">規則 {v.rule}　{v.ruleName}</span>
+                  <span className="rule">規則 {v.rule}{'\u3000'}{v.ruleName}</span>
                   <span className="who">{v.guardName}{v.date ? ` · ${v.date}` : ''}</span>
                 </div>
                 <div className="msg">{v.message}</div>
@@ -56,8 +56,8 @@ export default function ViolationAudit({ violations, audits }: Props) {
             <div key={a.rule} className={`audit-row ${a.passed ? 'pass' : 'fail'}`}>
               <span className="dot" />
               <div>
-                <div className="name">R{a.rule}　{a.name}</div>
-                <div className="meas">{a.measured}　· 門檻 {a.threshold}</div>
+                <div className="name">R{a.rule}{'\u3000'}{a.name}</div>
+                <div className="meas">{a.measured}{'\u3000'}· 門檻 {a.threshold}</div>
               </div>
               <span className="badge">{a.passed ? 'PASS' : 'ALERT'}</span>
             </div>

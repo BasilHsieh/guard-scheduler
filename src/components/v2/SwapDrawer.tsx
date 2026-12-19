@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { MonthSchedule, Guard, Post, PostId, SwapRequest } from '../../types'
 import { Icon } from '../../ui/icons'
 import { postHours, dowLabelOf, dom, getAssignment } from '../../ui/helpers'
@@ -95,11 +95,13 @@ export default function SwapDrawer(p: Props) {
   const cellKey = selectedCell ? `${selectedCell.guardId}:${selectedCell.date}` : null
 
   // 切格時重置
-  useEffect(() => {
+  const [formCellKey, setFormCellKey] = useState(cellKey)
+  if (formCellKey !== cellKey) {
+    setFormCellKey(cellKey)
     setSubstituteId(null)
     setPaybackDate(null)
     setFailMessage(null)
-  }, [cellKey])
+  }
 
   // Esc 關閉
   useEffect(() => {
@@ -132,14 +134,12 @@ export default function SwapDrawer(p: Props) {
     return { year: n.getFullYear(), month: n.getMonth() + 1, dom: n.getDate() }
   })()
 
-  const isPastDate = (date: string) => {
-    const d = dom(date)
-    if (schedule.year < now.year) return true
-    if (schedule.year > now.year) return false
-    if (schedule.month < now.month) return true
-    if (schedule.month > now.month) return false
-    return d < now.dom
-  }
+  const { year: nowYear, month: nowMonth, dom: nowDom } = now
+  const isPastDate = useCallback((date: string) => {
+    if (schedule.year !== nowYear) return schedule.year < nowYear
+    if (schedule.month !== nowMonth) return schedule.month < nowMonth
+    return dom(date) < nowDom
+  }, [schedule.year, schedule.month, nowYear, nowMonth, nowDom])
 
   const paybackCandidates = useMemo(() => {
     if (!selectedCell || !substituteId) return []
@@ -153,7 +153,7 @@ export default function SwapDrawer(p: Props) {
       if (postHours(posts, subA.postId) !== borrowHours) return false
       return true
     })
-  }, [selectedCell, substituteId, schedule, posts, borrowHours])
+  }, [selectedCell, substituteId, schedule, posts, borrowHours, isPastDate])
 
   const scoredCandidates = useMemo(() => {
     if (!selectedCell || !substituteId) return []
@@ -250,9 +250,7 @@ export default function SwapDrawer(p: Props) {
       guards, posts, holidays, 3,
       date => !isPastDate(date),
     )
-    // isPastDate 只依 schedule 與 now，已涵蓋在 schedule 內
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [preview, selectedCell, schedule, guards, posts, holidays, carryIn])
+  }, [preview, selectedCell, schedule, guards, posts, holidays, carryIn, isPastDate])
 
   const canApply = !!(selectedCell && substituteId && paybackDate && paybackPostId && preview?.ok && !applying)
 
