@@ -9,6 +9,7 @@ import {
 import { generateSchedule, buildCarryOver, prevMonthOf, type MonthContext } from './lib/scheduler'
 import { loadCalendar, getUsableCachedCalendar, findHolidayMismatches } from './lib/calendar'
 import { validateSchedule, calcMonthlyHours, calcPostCounts, type Violation } from './lib/validator'
+import { nextMonthOf, carryViolations, addedNextMonthViolations, summarizeNextMonth } from './lib/nextMonth'
 import { getDevTestState, setDevTestState } from './lib/clock'
 import { ALL_POST_IDS } from './ui/constants'
 import { toDisplayViolations, buildAuditRows } from './ui/helpers'
@@ -54,6 +55,8 @@ export default function App() {
   const [schedule, setSchedule] = useState<MonthSchedule | null>(null)
   // 上個月的班表：產生、驗證、調班都要接著它的月底往下算（跨月連上天數、相鄰同哨、假日交替）
   const [prevSchedule, setPrevSchedule] = useState<MonthSchedule | null>(null)
+  // 下個月已存的班表：改這個月時先算下個月月初會不會因此違規，會的話先講
+  const [nextSchedule, setNextSchedule] = useState<MonthSchedule | null>(null)
   const [swapRequests, setSwapRequestsState] = useState<SwapRequest[]>([])
   const [selectedCell, setSelectedCell] = useState<SelectedCell | null>(null)
   const [injectedViolations, setInjectedViolations] = useState<Violation[]>([])
@@ -95,6 +98,8 @@ export default function App() {
     setSchedule(getSchedule(month.year, month.month))
     const pm = prevMonthOf(month.year, month.month)
     setPrevSchedule(getSchedule(pm.year, pm.month))
+    const nm = nextMonthOf(month.year, month.month)
+    setNextSchedule(getSchedule(nm.year, nm.month))
     setSwapRequestsState(getSwapRequests(month.year, month.month))
     setSelectedCell(null)
   }
@@ -159,11 +164,21 @@ export default function App() {
     const prev = getSchedule(pm.year, pm.month)
     const carryOver = prev && prev.days.length > 0 ? buildCarryOver(prev) : undefined
     setPrevSchedule(prev)
+    // 下個月已經排好的話，盡量排成不會讓下個月月初違規的樣子
+    const nm = nextMonthOf(month.year, month.month)
+    const next = getSchedule(nm.year, nm.month)
+    setNextSchedule(next)
     const result = generateSchedule(month.year, month.month, activeG, posts, holidays, {
       attempts: solverAttempts,
       carryOver,
+      nextMonth: next,
     })
     if (result.days.length > 0) {
+      const added = addedNextMonthViolations(schedule, result, next, posts, activeG.map(g => g.id))
+      if (added.length > 0 && !window.confirm(
+        `重新產生後，${summarizeNextMonth(added, nm.month, activeG)}。\n\n` +
+        `仍要套用嗎？（按「取消」維持目前的 ${month.month} 月班表）`
+      )) return
       saveSchedule(result)
       setSchedule(result)
       setInjectedViolations([])
@@ -254,6 +269,13 @@ export default function App() {
     if (!schedule) return []
     return validateSchedule(schedule, posts, activeGuards.map(g => g.id), carryIn)
   }, [schedule, posts, activeGuards, carryIn])
+
+  // 下個月月初因為接這個月月底才違規的（在這個月也看得到，不用切過去才發現）
+  const nextMonthNum = nextMonthOf(month.year, month.month).month
+  const nextCarryViolations: Violation[] = useMemo(
+    () => carryViolations(schedule, nextSchedule, posts, activeGuards.map(g => g.id)),
+    [schedule, nextSchedule, posts, activeGuards]
+  )
 
   const allViolations = useMemo(
     () => [...realViolations, ...injectedViolations],
@@ -362,6 +384,15 @@ export default function App() {
               </div>
             )}
 
+            {nextCarryViolations.length > 0 && (
+              <div className="notice-banner warn" role="alert">
+                <span>
+                  ⚠ {summarizeNextMonth(nextCarryViolations, nextMonthNum, activeGuards, '月初有')}。
+                  這些是接這個月月底才違規的：調整這個月月底的班，或到 {nextMonthNum} 月重新產生、調班都可以解。
+                </span>
+              </div>
+            )}
+
             {!schedule ? (
               <div className="main-card">
                 <div className="swap-empty" style={{ padding: 64 }}>
@@ -452,6 +483,7 @@ export default function App() {
           posts={posts}
           holidays={holidays}
           carryIn={carryIn}
+          nextSchedule={nextSchedule}
           selectedCell={selectedCell}
           setSelectedCell={setSelectedCell}
           simulatedToday={effSimulatedToday}

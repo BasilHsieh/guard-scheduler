@@ -1,6 +1,6 @@
 import type { Guard, Post, DaySchedule, MonthSchedule, Assignment, PostId } from '../types'
-import { buildGridContext, scoreCells, repairCells, postIdOf, type RepairOptions } from './swapRepair'
-import { planHolidayShifts, newPlanCache, type HolidayPlan, type PlanCache } from './holidayPlan'
+import { buildGridContext, scoreCells, repairCells, postIdOf, nextHeadHard, type RepairOptions } from './swapRepair'
+import { planHolidayShifts, newPlanCache, type EndAfter, type HolidayPlan, type PlanCache } from './holidayPlan'
 
 // ─── 型別 ────────────────────────────────────────────────────────────────────
 
@@ -37,6 +37,7 @@ interface RuntimeState {
 interface AttemptResult {
   days: DaySchedule[]
   hardViolations: number   // 0 = 所有硬約束滿足
+  nextHard: number         // 下個月已存時：下個月月初因接本月月底而違規的筆數（沒有下個月就是 0）
   hoursSpread: number
   postExcessSum: number    // ∑ max(0, spread - 1) across all posts（門檻超額加總）
   postSpreadSum: number    // ∑ spread（絕對哨點差加總，tiebreak 用）
@@ -392,7 +393,8 @@ function attemptSchedule(
   carryOver: MonthContext | undefined,
   rng: () => number,
   lockedCells?: LockedCells,
-  planCache?: PlanCache
+  planCache?: PlanCache,
+  nextHead?: NextHead
 ): DaySchedule[] | null {
   const weekdayPostIds = posts.filter((p) => p.type === 'weekday').map((p) => p.id) as PostId[]
   const holidayPostIds = posts.filter((p) => p.type === 'holiday').map((p) => p.id) as PostId[]
@@ -402,12 +404,20 @@ function attemptSchedule(
   const guardIds = activeGuards.map((g) => g.id)
   const nextDates = nextMonthUntilSunday(allDates)
   const plan = planCache
-    ? planHolidayShifts(allDates, nextDates, isHolidayDate, holidayPostIds, guardIds, carryOver, lockedCells, rng, planCache)
+    ? planHolidayShifts(
+        allDates, nextDates, isHolidayDate, holidayPostIds, guardIds, carryOver, lockedCells, rng, planCache,
+        nextHead?.endAfter
+      )
     : null
+  // 下個月已排好：月底照下個月真正的班預留休息，不用猜
+  if (plan && nextHead) {
+    plan.lookahead = {}
+    for (const d of nextDates) if (nextHead.byDate[d]) plan.lookahead[d] = nextHead.byDate[d].slot
+  }
   const targets = plan
     ? calcTargetCounts(allDates, holidays, posts, activeGuards, rng, plan.counts)
     : staticTargets
-  const restAhead = plan ? buildRestAhead(allDates, nextDates, isHolidayDate, guardIds, plan) : null
+  const restAhead = plan ? buildRestAhead(allDates, nextDates, isHolidayDate, guardIds, plan, nextHead) : null
 
   const state = initState(activeGuards, targets, carryOver)
 
@@ -437,6 +447,33 @@ function attemptSchedule(
   return days
 }
 
+/**
+ * 已排好的下個月，排這個月時要接的部分：
+ *   endAfter  每人下個月第一次假日 F/G 班（假日班計畫照它讓月底六日、F/G 交替）
+ *   byDate    下個月每天誰站哪哨、是不是假日（月底預留休息用）
+ */
+interface NextHead {
+  endAfter: EndAfter
+  byDate: Record<string, { slot: Partial<Record<PostId, string>>; isHoliday: boolean }>
+}
+
+function buildNextHead(next: MonthSchedule): NextHead {
+  const endAfter: EndAfter = {}
+  const byDate: NextHead['byDate'] = {}
+  for (const d of next.days) {
+    const slot: Partial<Record<PostId, string>> = {}
+    for (const a of d.assignments) {
+      if (!a.postId) continue
+      slot[a.postId] = a.guardId
+      if (d.isHoliday && (a.postId === 'F' || a.postId === 'G') && !endAfter[a.guardId]) {
+        endAfter[a.guardId] = { dow: dayOfWeek(d.date), post: a.postId }
+      }
+    }
+    byDate[d.date] = { slot, isHoliday: d.isHoliday }
+  }
+  return { endAfter, byDate }
+}
+
 /** 下個月 1 號到第一個週日（月底替下個月第一個週末預留休息用） */
 function nextMonthUntilSunday(allDates: string[]): string[] {
   const out: string[] = []
@@ -462,12 +499,15 @@ function buildRestAhead(
   nextDates: string[],
   isHolidayDate: (d: string) => boolean,
   guardIds: string[],
-  plan: HolidayPlan
+  plan: HolidayPlan,
+  nextHead?: NextHead
 ): RestAhead {
   const dates = [...allDates, ...nextDates]
   const inMonth = (j: number) => j < allDates.length
   const holidayAt = (j: number) =>
-    inMonth(j) ? isHolidayDate(dates[j]) : [0, 6].includes(dayOfWeek(dates[j]))
+    inMonth(j)
+      ? isHolidayDate(dates[j])
+      : nextHead?.byDate[dates[j]]?.isHoliday ?? [0, 6].includes(dayOfWeek(dates[j]))
   const works = (gid: string, j: number) =>
     Object.values((inMonth(j) ? plan.assign : plan.lookahead)[dates[j]] ?? {}).includes(gid)
   return allDates.map((date, i) => {
@@ -553,14 +593,15 @@ function evaluateAttempt(
     }
   }
 
-  return { days, hardViolations: 0, hoursSpread, postExcessSum, postSpreadSum, diffCount }
+  return { days, hardViolations: 0, nextHard: 0, hoursSpread, postExcessSum, postSpreadSum, diffCount }
 }
 
 // 字典序比較（對齊 Python solver._objective）：
-//   硬違規 → 時數門檻超額 → 哨點門檻超額加總 → 跟 baseline 差異數 → 絕對時數差 → 絕對哨點差加總
+//   硬違規 → 害下個月月初違規的筆數 → 時數門檻超額 → 哨點門檻超額加總 → 跟 baseline 差異數 → 絕對時數差 → 絕對哨點差加總
 // diffCount 只在調班場景有意義（一般新排班所有 attempts 都是 0，不會影響）
 function isBetter(a: AttemptResult, b: AttemptResult): boolean {
   if (a.hardViolations !== b.hardViolations) return a.hardViolations < b.hardViolations
+  if (a.nextHard !== b.nextHard) return a.nextHard < b.nextHard
   const aHourExcess = Math.max(0, a.hoursSpread - 12)
   const bHourExcess = Math.max(0, b.hoursSpread - 12)
   if (aHourExcess !== bHourExcess) return aHourExcess < bHourExcess
@@ -598,6 +639,13 @@ export interface GenerateOptions {
    * 讓每人 F、G 次數各差 ≤1，月底兩種假日節奏的人數也盡量一半一半；再逐日排平日班。
    */
   planHolidays?: boolean
+  /**
+   * 下個月已存的班表（回頭重排這個月時用）。有傳時：
+   *   假日班計畫讓每人月底最後一次假日班跟下個月第一次六日、F/G 交替（排不出來照舊排），
+   *   月底照下個月真正的班預留休息，
+   *   排完後小修連「下個月月初因接本月月底而違規」一起修到 0（修不到照原本只顧本月的小修）。
+   */
+  nextMonth?: MonthSchedule | null
 }
 
 /** 排完後小修的搜尋範圍：最多對調 6 次、每層留 40 個版本（修得到多半幾毫秒，修不到約 0.1–0.2 秒） */
@@ -614,10 +662,11 @@ function polishDays(
   days: DaySchedule[],
   posts: Post[],
   carryOver: MonthContext | undefined,
-  lockedCells: LockedCells | undefined
+  lockedCells: LockedCells | undefined,
+  nextMonth?: MonthSchedule | null
 ): DaySchedule[] {
   const draft: MonthSchedule = { year, month, days, updatedAt: '' }
-  const ctx = buildGridContext(draft, posts, carryOver)
+  const ctx = buildGridContext(draft, posts, carryOver, nextMonth)
   if (scoreCells(ctx, ctx.base) === 0) return days
 
   const editable = new Uint8Array(ctx.D * ctx.G).fill(1)
@@ -632,7 +681,10 @@ function polishDays(
   }
 
   const fixed = repairCells(ctx, ctx.base, editable, 0, POLISH_SEARCH)
-  if (!fixed) return days
+  if (!fixed) {
+    // 連下個月一起修不到 → 退回只顧本月（跟沒有下個月時一樣）
+    return nextMonth?.days.length ? polishDays(year, month, days, posts, carryOver, lockedCells) : days
+  }
 
   const col = new Map(ctx.guardIds.map((gid, j) => [gid, j]))
   return days.map((d, i) => ({
@@ -666,11 +718,12 @@ export function generateSchedule(
 
   let best: AttemptResult | null = null
   const planCache: PlanCache | undefined = options.planHolidays === false ? undefined : newPlanCache()
+  const nextHead = options.nextMonth?.days.length ? buildNextHead(options.nextMonth) : undefined
 
   for (let i = 0; i < attempts; i++) {
     const rng = makeRng(baseSeed + i * 2654435761)
     const days = attemptSchedule(
-      allDates, holidays, activeGuards, posts, targets, options.carryOver, rng, options.lockedCells, planCache
+      allDates, holidays, activeGuards, posts, targets, options.carryOver, rng, options.lockedCells, planCache, nextHead
     )
 
     if (!days) {
@@ -679,6 +732,7 @@ export function generateSchedule(
         best = {
           days: [],
           hardViolations: 1,
+          nextHard: Infinity,
           hoursSpread: Infinity,
           postExcessSum: Infinity,
           postSpreadSum: Infinity,
@@ -689,6 +743,10 @@ export function generateSchedule(
     }
 
     const evalResult = evaluateAttempt(days, posts, activeGuards, options.baseline)
+    if (nextHead) {
+      const ctx = buildGridContext({ year, month, days, updatedAt: '' }, posts, options.carryOver, options.nextMonth)
+      evalResult.nextHard = nextHeadHard(ctx, ctx.base)
+    }
     if (!best || isBetter(evalResult, best)) best = evalResult
 
     // 完美解提前結束：
@@ -697,6 +755,7 @@ export function generateSchedule(
     if (
       !options.baseline &&
       best.hardViolations === 0 &&
+      best.nextHard === 0 &&
       best.hoursSpread <= 12 &&
       best.postExcessSum === 0
     ) break
@@ -711,7 +770,7 @@ export function generateSchedule(
   const days =
     options.polish === false
       ? best.days
-      : polishDays(year, month, best.days, posts, options.carryOver, options.lockedCells)
+      : polishDays(year, month, best.days, posts, options.carryOver, options.lockedCells, options.nextMonth)
   return { year, month, days, updatedAt: new Date().toISOString() }
 }
 

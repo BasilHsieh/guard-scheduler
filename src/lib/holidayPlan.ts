@@ -18,6 +18,10 @@
  *   2. 有平日國定假日（可以換節奏）的月份，同時讓月底兩種節奏的人數一半一半，
  *      下個月不管有幾個週六、週日都排得平均。
  *   3. 做不到差 ≤1 就放寬到差 ≤2，再做不到回傳 null，照舊逐日排。
+ *   4. 下個月已經排好時（回頭重排這個月），可以傳 endAfter：每人下個月第一次假日 F/G 班。
+ *      先找「每人本月最後一次假日班都跟它六日、F/G 交替」的排法，
+ *      例：1/2（六）站 G 的王大明，12 月最後一次假日班就不能是週六、也不能是 G，只能是週日 F。
+ *      找不到才照原本的方式排（下個月月初會違規，畫面另外警告）。
  *
  * 搜尋只排假日班；平日班仍由 scheduler.ts 逐日排，並照這份計畫替要上假日班的人預留休息。
  */
@@ -40,15 +44,18 @@ export interface HolidayPlan {
 
 /**
  * 跨 attempt 共用：已經證明做不到的放寬層級，之後的 attempt 直接跳過。
- * [0] 連下個月第一個週末一起排、[1] 只排本月，各記各的。
+ * [0] 連下個月第一個週末一起排、[1] 只排本月、[2] 接已排好的下個月（endAfter），各記各的。
  */
 export interface PlanCache {
-  minLevel: [number, number]
+  minLevel: [number, number, number]
 }
 
 export function newPlanCache(): PlanCache {
-  return { minLevel: [0, 0] }
+  return { minLevel: [0, 0, 0] }
 }
+
+/** 每人下個月第一次假日 F/G 班（星期幾、哪一哨）；下個月沒有假日班的人不列 */
+export type EndAfter = Record<string, { dow: number; post: PostId }>
 
 /** 一段連續的假日班最多排幾天（留彈性給平日排休，避免撞上連上 6 天的上限） */
 const MAX_RUN = 3
@@ -100,13 +107,15 @@ export function planHolidayShifts(
   carryOver: MonthContext | undefined,
   lockedCells: LockedCells | undefined,
   rng: () => number,
-  cache: PlanCache
+  cache: PlanCache,
+  endAfter?: EndAfter
 ): HolidayPlan | null {
   // 只處理 F/G：規則 3、4 是為這兩哨訂的
   if (holidayPosts.length === 0 || holidayPosts.some((p) => p !== 'F' && p !== 'G')) return null
   if (guardIds.length < holidayPosts.length) return null
   const args = [allDates, isHolidayDate, holidayPosts, guardIds, carryOver, lockedCells, rng] as const
   return (
+    (endAfter ? planWith(...args, [], cache, 2, endAfter) : null) ??
     planWith(...args, nextDates, cache, 0) ??
     (nextDates.length > 0 ? planWith(...args, [], cache, 1) : null)
   )
@@ -122,7 +131,8 @@ function planWith(
   rng: () => number,
   nextDates: string[],
   cache: PlanCache,
-  mode: 0 | 1
+  mode: 0 | 1 | 2,
+  endAfter?: EndAfter
 ): HolidayPlan | null {
   const N = guardIds.length
   const P = holidayPosts.length
@@ -155,6 +165,8 @@ function planWith(
   const carryPrevPost = guardIds.map((id) => carryOver?.lastPost[id] ?? null)
   const initDow = guardIds.map((id) => carryOver?.lastHolidayDow[id] ?? -1)
   const initPost = guardIds.map((id) => carryOver?.lastHolidayPost[id] ?? null)
+  const endDow = guardIds.map((id) => endAfter?.[id]?.dow ?? -1)
+  const endPost = guardIds.map((id) => endAfter?.[id]?.post ?? null)
 
   // 這個月完全沒有平日國定假日時，節奏只會從「還沒定」變成甲或乙，不會在甲乙之間換：
   // 月底的人數差最少就是月初的差扣掉還沒定的人。用這個當下限，搜到就停。
@@ -248,9 +260,22 @@ function planWith(
     }
 
     // 回傳 true = 停止搜尋（找到最好的、或步數用完）
+    // 接已排好的下個月：每人本月最後一次假日班要跟下個月第一次六日、F/G 都交替
+    function endMatches(): boolean {
+      for (let g = 0; g < N; g++) {
+        // 本月沒排到假日班的人，下個月接的是空的（buildCarryOver 只看本月），不用比
+        if (endPost[g] === null || tot[g] === 0) continue
+        if (lastDow[g] === endDow[g] || lastPost[g] === endPost[g]) return false
+      }
+      return true
+    }
+
     function dfsDay(k: number): boolean {
       // 本月排完：記下月底兩種節奏的人數差（下個月第一個週末只是預留，不算）
-      if (k === H) monthEndImbalance = rhythmImbalance(lastDow, lastPost)
+      if (k === H) {
+        if (endAfter && !endMatches()) return false
+        monthEndImbalance = rhythmImbalance(lastDow, lastPost)
+      }
       if (k === days.length) {
         const imbalance = monthEndImbalance
         if (!best || imbalance < best.imbalance) best = { imbalance, pick: pick.map((r) => [...r]) }
